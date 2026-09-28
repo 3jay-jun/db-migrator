@@ -284,6 +284,10 @@ class PostgresTargetAdapter:
                 ) from exc
         raise AssertionError("unreachable")
 
+    def rollback(self) -> None:
+        if self._dml_connection is not None:
+            self._dml_connection.rollback()
+
     def commit(self) -> None:
         if self._dml_connection is not None:
             self._dml_connection.commit()

@@ -13,7 +13,7 @@ from db_migrator.adapters.mysql import MySqlAdapterError
 from db_migrator.adapters.postgres import PostgresAdapterError
 from db_migrator.adapters.registry import AdapterRegistryError, DbmsAdapterRegistry, default_adapter_registry
 from db_migrator.config.loader import ConfigLoadError, load_config
-from db_migrator.config.models import AppConfig, ColumnTransformConfig, Dbms, IndexApplyTiming, SourceConfig, SourceOnlyColumnAction, TableRunConfig
+from db_migrator.config.models import AppConfig, ColumnTransformConfig, Dbms, ExistingTablePolicy, IndexApplyTiming, SourceConfig, SourceOnlyColumnAction, TableRunConfig
 from db_migrator.connection import ResolvedAppConfig, TunnelError, TunnelFactory, TunnelManager
 from db_migrator.core.checkpoint import CheckpointStore
 from db_migrator.core.ddl_execution import DdlExecutionBlocked, execute_schema_ddl
@@ -618,8 +618,10 @@ class MigrationApplicationService:
                 write_incremental_report(report, resolved_output_dir)
             return CommandResult(
                 command="migrate-incremental",
-                success=True,
-                message=f"incremental_report={resolved_output_dir} tables={len(report.tables)} rows_upserted={report.rows_upserted}",
+                success=all(table.status in {"completed", "skipped"} for table in report.tables),
+                status=_migration_status(report.tables),
+                details={"tables": report.tables},
+                message=f"status={_migration_status(report.tables)} incremental_report={resolved_output_dir} tables={len(report.tables)} rows_upserted={report.rows_upserted}",
                 job_id=original_config.job.name,
                 output_dir=resolved_output_dir,
                 report_html=resolved_output_dir / "summary.html",
@@ -647,6 +649,9 @@ class MigrationApplicationService:
                 assert runtime.target is not None
                 app_config = runtime.resolved
                 original_config = runtime.original
+                if retry_failed_only is not None and original_config.migration.existing_table_policy is ExistingTablePolicy.SYNC:
+                    return CommandResult(command=command, success=False, status="blocked",
+                        message="Sync resume/retry is blocked. Run a full-table sync to rebuild the complete source key set.")
                 checkpoint_store = CheckpointStore(checkpoint_db)
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
                 target_scan_snapshot = self._load_target_snapshot(app_config, original_config)
@@ -686,8 +691,10 @@ class MigrationApplicationService:
                 )
             return CommandResult(
                 command=command,
-                success=True,
-                message=f"job_id={result.job_id} tables={len(result.tables)} rows_written={result.rows_written}",
+                success=all(table.status in {"completed", "skipped"} for table in result.tables),
+                status=_migration_status(result.tables),
+                details={"tables": result.tables},
+                message=f"status={_migration_status(result.tables)} job_id={result.job_id} tables={len(result.tables)} rows_written={result.rows_written}",
                 job_id=result.job_id,
                 table_count=len(result.tables),
                 rows_written=result.rows_written,
@@ -927,3 +934,11 @@ def _target_schema_name(app_config: AppConfig) -> str:
     if app_config.target.dbms in {Dbms.MYSQL, Dbms.MARIADB}:
         return app_config.target.database
     return app_config.source.schema_name
+
+
+def _migration_status(tables) -> str:
+    statuses = {table.status for table in tables}
+    for status in ("recovery_required", "cancelled", "failed", "blocked"):
+        if status in statuses:
+            return status
+    return "completed" if statuses <= {"completed", "skipped"} else "failed"

@@ -109,6 +109,9 @@ class ColumnPlanTargetAdapter:
     def end_sync_keys(self, table_schema: TableSchema) -> None:
         self._target.end_sync_keys(self._plan_for(table_schema).target_table)
 
+    def rollback(self) -> None:
+        self._target.rollback()
+
     def commit(self) -> None:
         self._target.commit()
 

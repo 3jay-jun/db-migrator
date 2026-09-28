@@ -663,6 +663,10 @@ class MySqlTargetAdapter:
                 f"Failed to sample target rows for table: {table.name}. detail={safe_error_detail(exc)}"
             ) from exc
 
+    def rollback(self) -> None:
+        if self._dml_connection is not None:
+            self._dml_connection.rollback()
+
     def commit(self) -> None:
         if self._dml_connection is not None:
             self._dml_connection.commit()

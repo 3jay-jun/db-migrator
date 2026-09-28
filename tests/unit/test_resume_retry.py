@@ -54,6 +54,9 @@ class RecordingTarget:
         self.written_tables.append(table_schema.ref.name)
         return WriteResult(success=True, rows_written=len(rows), message="written")
 
+    def rollback(self) -> None:
+        return None
+
     def commit(self) -> None:
         return None
 

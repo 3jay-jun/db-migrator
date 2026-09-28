@@ -1067,6 +1067,9 @@ class FakeAdapter:
     def end_sync_keys(self, table_schema: TableSchema) -> None:
         self.sync_keys.append((table_schema.ref.name, ("end",)))
 
+    def rollback(self) -> None:
+        return None
+
     def commit(self) -> None:
         return None
 

@@ -24,6 +24,9 @@ class IncrementalTargetWriter(Protocol):
     def upsert_batch(self, table_schema: TableSchema, rows: tuple[RowData, ...], keys: tuple[str, ...]) -> WriteResult:
         """Upsert one incremental batch."""
 
+    def rollback(self) -> None:
+        """Discard all uncommitted writes before reusing the connection."""
+
     def commit(self) -> None:
         """Commit pending writes."""
 
@@ -63,18 +66,16 @@ def migrate_incremental_tables(
     incremental_config: IncrementalConfig,
     target_table_resolver: Callable[[TableRef], TableRef] | None = None,
 ) -> IncrementalMigrationReport:
-    results = tuple(
-        _migrate_one_incremental_table(
-            table=table,
-            source=source,
-            target=target,
-            migration_config=migration_config,
-            incremental_config=incremental_config,
-            target_table_resolver=target_table_resolver,
+    results = []
+    for table in tables:
+        result = _migrate_one_incremental_table(
+            table=table, source=source, target=target, migration_config=migration_config,
+            incremental_config=incremental_config, target_table_resolver=target_table_resolver,
         )
-        for table in tables
-    )
-    return IncrementalMigrationReport(job_id=job_id, delete_sync_supported=False, tables=results)
+        results.append(result)
+        if result.status in {"cancelled", "recovery_required"}:
+            break
+    return IncrementalMigrationReport(job_id=job_id, delete_sync_supported=False, tables=tuple(results))
 
 
 def _migrate_one_incremental_table(
@@ -113,57 +114,51 @@ def _migrate_one_incremental_table(
             message="Upsert requires primary key or unique index.",
         )
 
-    rows_upserted = 0
+    rows_upserted = batches_upserted = 0
+    committed_rows = committed_batches = 0
     uncommitted_rows = 0
-    batches_upserted = 0
+    committing = False
     try:
-        for batch in source.read_incremental_rows(
-            table.ref,
-            writable_columns(table),
-            watermark,
-            migration_config.batch_size,
-        ):
+        for batch in source.read_incremental_rows(table.ref, writable_columns(table), watermark, migration_config.batch_size):
             write_result = target.upsert_batch(table, batch.rows, keys)
             if not write_result.success:
-                return IncrementalTableResult(
-                    table=table.ref,
-                    status="failed",
-                    rows_upserted=rows_upserted,
-                    batches_upserted=batches_upserted,
-                    watermark_column=watermark.column,
-                    watermark_start_value=watermark.start_value,
-                    watermark_end_value=watermark.end_value,
-                    upsert_keys=keys,
-                    target_table=target_table,
-                    message=write_result.message,
-                )
+                raise RuntimeError(write_result.message)
             rows_upserted += write_result.rows_written
             uncommitted_rows += write_result.rows_written
             batches_upserted += 1
             if uncommitted_rows >= migration_config.commit_interval:
+                committing = True
                 target.commit()
+                committed_rows, committed_batches = rows_upserted, batches_upserted
+                committing = False
                 uncommitted_rows = 0
         if uncommitted_rows > 0:
+            committing = True
             target.commit()
-    except Exception as exc:
+            committed_rows, committed_batches = rows_upserted, batches_upserted
+            committing = False
+    except (Exception, KeyboardInterrupt) as exc:
+        try:
+            target.rollback()
+        except Exception as rollback_error:
+            close = getattr(target, "close", None)
+            if callable(close):
+                close()
+            raise RuntimeError("Target rollback failed; incremental migration stopped.") from rollback_error
         return IncrementalTableResult(
             table=table.ref,
-            status="failed",
-            rows_upserted=rows_upserted,
-            batches_upserted=batches_upserted,
-            watermark_column=watermark.column,
-            watermark_start_value=watermark.start_value,
-            watermark_end_value=watermark.end_value,
-            upsert_keys=keys,
-            target_table=target_table,
-            message=str(exc),
+            status="recovery_required" if committing else ("cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"),
+            rows_upserted=committed_rows, batches_upserted=committed_batches,
+            watermark_column=watermark.column, watermark_start_value=watermark.start_value,
+            watermark_end_value=watermark.end_value, upsert_keys=keys, target_table=target_table,
+            message=("Target commit outcome requires verification. " if committing else "") + (str(exc) or "Migration cancelled by user."),
         )
 
     return IncrementalTableResult(
         table=table.ref,
         status="completed",
-        rows_upserted=rows_upserted,
-        batches_upserted=batches_upserted,
+        rows_upserted=committed_rows,
+        batches_upserted=committed_batches,
         watermark_column=watermark.column,
         watermark_start_value=watermark.start_value,
         watermark_end_value=watermark.end_value,

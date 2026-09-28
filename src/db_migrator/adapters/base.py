@@ -58,6 +58,12 @@ class SourceAdapter(Protocol):
 
 
 class TargetAdapter(Protocol):
+    def commit(self) -> None:
+        """Commit pending writes."""
+
+    def rollback(self) -> None:
+        """Discard pending writes before processing another table."""
+
     def test_connection(self) -> bool:
         """Return whether the target database connection is available."""
 

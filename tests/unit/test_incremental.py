@@ -43,6 +43,9 @@ class FakeIncrementalTarget:
         self.upserts.append((table_schema.ref.name, keys, rows))
         return WriteResult(success=True, rows_written=len(rows), message="upserted")
 
+    def rollback(self) -> None:
+        return None
+
     def commit(self) -> None:
         self.commit_count += 1
 

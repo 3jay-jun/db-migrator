@@ -92,6 +92,9 @@ class FakeTargetWriter:
         self.written_batches.append((table_schema.ref.name, rows))
         return WriteResult(success=True, rows_written=len(rows), message="written")
 
+    def rollback(self) -> None:
+        return None
+
     def commit(self) -> None:
         self.commit_count += 1
 

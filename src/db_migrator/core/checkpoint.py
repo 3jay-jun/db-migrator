@@ -41,7 +41,27 @@ class CheckpointStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
+    def save_commit_pending(self, job_id: str, batch: RowBatch) -> None:
+        cursor = batch.failure_cursor
+        self._insert_checkpoint(BatchCheckpoint(
+            job_id=job_id, table=batch.table, batch_number=batch.batch_number,
+            committed_rows=0, next_offset=cursor.offset, status="commit_pending",
+            cursor_strategy=cursor.strategy.value, key_columns=cursor.key_columns,
+            last_key_values=cursor.last_key_values,
+            message="Target commit outcome must be verified before replay.",
+        ))
+
+    def save_batches_success(self, job_id: str, batches: tuple[RowBatch, ...]) -> tuple[BatchCheckpoint, ...]:
+        checkpoints = tuple(self._success_checkpoint(job_id, batch) for batch in batches)
+        self._insert_checkpoints(checkpoints)
+        return checkpoints
+
     def save_batch_success(self, job_id: str, batch: RowBatch) -> BatchCheckpoint:
+        checkpoint = self._success_checkpoint(job_id, batch)
+        self._insert_checkpoint(checkpoint)
+        return checkpoint
+
+    def _success_checkpoint(self, job_id: str, batch: RowBatch) -> BatchCheckpoint:
         next_cursor = batch.next_cursor or ReadCursor.offset_cursor()
         checkpoint = BatchCheckpoint(
             job_id=job_id,
@@ -54,7 +74,6 @@ class CheckpointStore:
             key_columns=next_cursor.key_columns,
             last_key_values=next_cursor.last_key_values,
         )
-        self._insert_checkpoint(checkpoint)
         return checkpoint
 
     def save_batch_failure(self, job_id: str, batch: RowBatch, message: str) -> BatchCheckpoint:
@@ -212,7 +231,7 @@ class CheckpointStore:
                 ) latest
                   on latest.latest_id = c.id
                 where c.job_id = ?
-                  and c.status = 'failed'
+                  and c.status in ('failed', 'commit_pending', 'checkpoint_failed_after_commit', 'recovery_required')
                 order by c.schema_name, c.table_name
                 """,
                 (job_id, job_id),
@@ -251,40 +270,44 @@ class CheckpointStore:
             )
 
     def _insert_checkpoint(self, checkpoint: BatchCheckpoint) -> None:
+        self._insert_checkpoints((checkpoint,))
+
+    def _insert_checkpoints(self, checkpoints: tuple[BatchCheckpoint, ...]) -> None:
         with sqlite3.connect(self._db_path) as connection:
-            connection.execute(
-                """
-                insert into batch_checkpoints (
-                    job_id,
-                    schema_name,
-                    table_name,
-                    batch_number,
-                    committed_rows,
-                    next_offset,
-                    status,
-                    cursor_strategy,
-                    key_columns_json,
-                    last_key_values_json,
-                    message,
-                    saved_at
+            for checkpoint in checkpoints:
+                connection.execute(
+                    """
+                    insert into batch_checkpoints (
+                        job_id,
+                        schema_name,
+                        table_name,
+                        batch_number,
+                        committed_rows,
+                        next_offset,
+                        status,
+                        cursor_strategy,
+                        key_columns_json,
+                        last_key_values_json,
+                        message,
+                        saved_at
+                    )
+                    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        checkpoint.job_id,
+                        checkpoint.table.schema,
+                        checkpoint.table.name,
+                        checkpoint.batch_number,
+                        checkpoint.committed_rows,
+                        checkpoint.next_offset,
+                        checkpoint.status,
+                        checkpoint.cursor_strategy,
+                        json.dumps(checkpoint.key_columns, ensure_ascii=False),
+                        json.dumps(checkpoint.last_key_values, ensure_ascii=False, default=str),
+                        checkpoint.message,
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
                 )
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    checkpoint.job_id,
-                    checkpoint.table.schema,
-                    checkpoint.table.name,
-                    checkpoint.batch_number,
-                    checkpoint.committed_rows,
-                    checkpoint.next_offset,
-                    checkpoint.status,
-                    checkpoint.cursor_strategy,
-                    json.dumps(checkpoint.key_columns, ensure_ascii=False),
-                    json.dumps(checkpoint.last_key_values, ensure_ascii=False, default=str),
-                    checkpoint.message,
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
 
 
 def _ensure_column(connection: sqlite3.Connection, table_name: str, column_name: str, definition: str) -> None:
