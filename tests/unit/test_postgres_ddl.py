@@ -1,11 +1,24 @@
 from datetime import datetime, timezone
 
+import pytest
 from psycopg.types.json import Jsonb
 
-from db_migrator.adapters.postgres import PostgresDdlGenerator, PostgresTargetAdapter, _postgres_row_values
+from db_migrator.adapters.postgres import PostgresAdapterError, PostgresDdlGenerator, PostgresTargetAdapter, _postgres_row_values
 from db_migrator.config.models import TargetConfig
 from db_migrator.schema.models import ColumnSchema, PrimaryKey, TableRef, TableSchema
 from db_migrator.schema.type_mapping import mysql_type_to_common
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(b"\x00", False), (bytearray(b"\x01"), True), (memoryview(b"\x00"), False), (None, None)])
+def test_postgres_row_values_bind_bit_one_as_boolean(raw: object, expected: bool | None) -> None:
+    column = ColumnSchema("active", "bit(1)", mysql_type_to_common("bit(1)"), True, None, False, None, 1)
+    table = TableSchema(TableRef("source", "flags"), (column,))
+
+    bound = _postgres_row_values(table, {"active": raw}, ("active",))
+
+    assert bound[0] is expected
+    with pytest.raises(PostgresAdapterError, match="requires a single binary bit"):
+        _postgres_row_values(table, {"active": b"\x02"}, ("active",))
 
 
 def test_generate_postgres_create_table_uses_common_type_mapping_and_primary_key() -> None:

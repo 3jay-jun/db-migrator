@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +17,7 @@ class OverwriteAuditStore:
         self._initialize()
 
     def start_run(self, *, config: AppConfig, table_count: int) -> int:
-        with self._connect() as connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """
                 insert into overwrite_runs (
@@ -35,7 +37,7 @@ class OverwriteAuditStore:
             return int(cursor.lastrowid)
 
     def finish_run(self, run_id: int, *, status: str, message: str | None = None) -> None:
-        with self._connect() as connection:
+        with self._transaction() as connection:
             connection.execute(
                 "update overwrite_runs set status = ?, message = ?, finished_at = ? where id = ?",
                 (status, message, _now(), run_id),
@@ -51,7 +53,7 @@ class OverwriteAuditStore:
         message: str,
         ddl: str | None = None,
     ) -> None:
-        with self._connect() as connection:
+        with self._transaction() as connection:
             connection.execute(
                 """
                 insert into overwrite_table_actions (
@@ -66,7 +68,7 @@ class OverwriteAuditStore:
         return self._db_path
 
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with self._transaction() as connection:
             connection.execute(
                 """
                 create table if not exists overwrite_runs (
@@ -100,8 +102,10 @@ class OverwriteAuditStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._db_path)
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self._db_path)) as connection, connection:
+            yield connection
 
 
 def _now() -> str:

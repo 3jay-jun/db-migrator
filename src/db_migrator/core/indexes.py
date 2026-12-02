@@ -138,7 +138,7 @@ def _index_decision(
         reason = _post_data_reason(table, config)
 
     ddl = (
-        create_index_ddl(table.ref, index, target_dbms=target_dbms, target_database=config.target.database)
+        create_index_ddl(table.ref, index, target_dbms=target_dbms)
         if auto_convertible and timing is not IndexApplyTiming.SKIP
         else None
     )

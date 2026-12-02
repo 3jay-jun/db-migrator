@@ -16,12 +16,14 @@ import yaml
 from db_migrator.adapters.mysql import MySqlAdapterError
 from db_migrator.adapters.registry import AdapterRegistryError, default_adapter_registry
 from db_migrator.adapters.postgres import PostgresAdapterError
+from db_migrator.application.table_mapping import ColumnPlanTargetAdapter
 from db_migrator.config.loader import ConfigLoadError, load_config
 from db_migrator.config.models import IndexApplyTiming
 from db_migrator.core.checkpoint import CheckpointStore
 from db_migrator.core.ddl_execution import DdlExecutionBlocked, execute_schema_ddl
 from db_migrator.core.dml_migration import migrate_tables
 from db_migrator.core.events import EventLevel, EventPublisher, EventType, MigrationEvent, QueueEventPublisher
+from db_migrator.core.existing_table_policy import build_legacy_existing_table_execution_plan
 from db_migrator.core.foreign_keys import execute_foreign_key_ddls, generate_foreign_key_ddls
 from db_migrator.core.indexes import execute_index_ddls
 from db_migrator.core.validation import ValidationEndpoint, ValidationMetadata, validate_tables
@@ -32,7 +34,7 @@ from db_migrator.reports.final_report import write_validation_report
 from db_migrator.reports.metadata import ReportEndpoint
 from db_migrator.schema.dependency import plan_table_creation_order
 from db_migrator.schema.models import SchemaSnapshot, TableSchema
-from db_migrator.schema.table_mapping import TableMappingResolver
+from db_migrator.schema.schema_pair import SchemaPairResolver
 
 
 DOCKER_MISSING_MESSAGE = "Docker is not installed or not running. Self-test requires Docker Desktop."
@@ -356,7 +358,16 @@ def _run_migration_flow(
     target = registry.create_target(app_config.target)
     _publish_selftest_event(event_publisher, app_config.job.name, EventType.CONNECTION_TESTED, "Scanning source schema.")
     snapshot = source.scan_schema(app_config.source.schema_name)
-    target_snapshot = TableMappingResolver(app_config).target_snapshot_for(snapshot)
+    schema_plan = SchemaPairResolver(app_config).resolve(source_snapshot=snapshot)
+    target_snapshot = schema_plan.expected_target_snapshot
+    column_plans = schema_plan.column_plans
+    ddl_column_plans = {plan.target_table.ref: plan for plan in column_plans.values()}
+    execution_plan = build_legacy_existing_table_execution_plan(
+        tables=tuple(plan.target_table for plan in ddl_column_plans.values()),
+        policy=app_config.migration.existing_table_policy,
+        target_exists={table.ref: target.table_exists(table) for table in target_snapshot.tables},
+        column_plans=ddl_column_plans,
+    )
     ordered_tables = _dependency_ordered_tables(snapshot.tables)
     _publish_selftest_event(
         event_publisher,
@@ -372,11 +383,10 @@ def _run_migration_flow(
     checkpoint_db.unlink(missing_ok=True)
 
     dry_run_report = build_dry_run_report(
-        snapshot,
+        target_snapshot,
         source_snapshot=snapshot,
         source_dbms=app_config.source.dbms,
         target_dbms=app_config.target.dbms,
-        target_database=app_config.target.database,
         metadata=DryRunMetadata(
             generated_at=datetime.now(timezone.utc).isoformat(),
             source=ReportEndpoint(
@@ -402,10 +412,11 @@ def _run_migration_flow(
 
     execute_schema_ddl(
         config=app_config,
-        snapshot=snapshot,
+        snapshot=execution_plan.ddl_snapshot,
         executor=target,
         report_output_path=report_root / "ddl-execution.json",
         registry=registry,
+        execution_plan=execution_plan,
     )
     _publish_selftest_event(event_publisher, app_config.job.name, EventType.PLAN_CREATED, "Target DDL executed.")
 
@@ -415,11 +426,24 @@ def _run_migration_flow(
         job_id=app_config.job.name,
         tables=ordered_tables,
         source=source,
-        target=target,
+        target=ColumnPlanTargetAdapter(target, column_plans),
         checkpoint_store=CheckpointStore(checkpoint_db),
         event_publisher=dml_event_publisher,
         migration_config=app_config.migration,
+        column_plans=column_plans,
     )
+
+    index_result = execute_index_ddls(
+        config=app_config,
+        snapshot=target_snapshot,
+        executor=target,
+        phase=IndexApplyTiming.POST_DATA,
+        report_output_path=report_root / "index-execution-post-data.json",
+    )
+    if any(not result.success for result in index_result.indexes):
+        failed_index = next(result for result in index_result.indexes if not result.success)
+        raise RuntimeError(f"Self-test index execution failed: {failed_index.table}.{failed_index.index} {failed_index.message}")
+    _publish_selftest_event(event_publisher, app_config.job.name, EventType.PLAN_CREATED, "Target indexes executed.")
 
     if app_config.migration.apply_foreign_keys:
         foreign_key_ddls = generate_foreign_key_ddls(target_snapshot, target_dbms=app_config.target.dbms)
@@ -429,19 +453,10 @@ def _run_migration_flow(
             raise RuntimeError(f"Self-test foreign key execution failed: {failed.table}.{failed.constraint_name} {failed.message}")
         _publish_selftest_event(event_publisher, app_config.job.name, EventType.PLAN_CREATED, "Target foreign keys executed.")
 
-    execute_index_ddls(
-        config=app_config,
-        snapshot=target_snapshot,
-        executor=target,
-        phase=IndexApplyTiming.POST_DATA,
-        report_output_path=report_root / "index-execution-post-data.json",
-    )
-    _publish_selftest_event(event_publisher, app_config.job.name, EventType.PLAN_CREATED, "Target indexes executed.")
-
     validation_report = validate_tables(
         job_id=app_config.job.name,
         tables=ordered_tables,
-        reader=SourceTargetValidationReader(source, target),
+        reader=SourceTargetValidationReader(source, target, column_plans),
         verification=app_config.verification,
         metadata=ValidationMetadata(
             generated_at=datetime.now(timezone.utc).isoformat(),

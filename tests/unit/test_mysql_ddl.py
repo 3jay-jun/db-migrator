@@ -3,7 +3,7 @@ from uuid import UUID
 
 from db_migrator.adapters.mysql import MySqlDdlGenerator, _mysql_row_values, quote_mysql_identifier
 from db_migrator.schema.models import ColumnSchema, PrimaryKey, TableRef, TableSchema
-from db_migrator.schema.type_mapping import postgres_type_to_common
+from db_migrator.schema.type_mapping import mysql_type_to_common, postgres_type_to_common
 
 
 def test_quote_mysql_identifier_escapes_backticks() -> None:
@@ -159,3 +159,24 @@ def test_mysql_row_values_normalize_driver_specific_python_values() -> None:
         b"abc",
         datetime(2026, 1, 1, 9, 0),
     )
+
+
+def test_mysql_row_values_convert_bit_one_bytes_to_tinyint_value() -> None:
+    table = TableSchema(
+        ref=TableRef(schema="legacy", name="settings"),
+        columns=(
+            ColumnSchema(
+                name="enabled",
+                source_type="bit(1)",
+                common_type=mysql_type_to_common("bit(1)"),
+                nullable=False,
+                default=None,
+                is_generated=False,
+                generation_expression=None,
+                ordinal_position=1,
+            ),
+        ),
+    )
+
+    assert _mysql_row_values(table, {"enabled": b"\x00"}, ("enabled",)) == (0,)
+    assert _mysql_row_values(table, {"enabled": b"\x01"}, ("enabled",)) == (1,)

@@ -125,7 +125,7 @@ def _load_statement(table: TableSchema, columns: tuple[str, ...], csv_file: Path
         column_sql = ", ".join(quote_identifier(target_dbms, column) for column in columns)
         return (
             f"LOAD DATA LOCAL INFILE '{_sql_path(csv_file)}'\n"
-            f"INTO TABLE {qualified_table_name(target_dbms, target_database, table.ref.name)}\n"
+            f"INTO TABLE {qualified_table_name(target_dbms, table.ref.schema or target_database, table.ref.name)}\n"
             "CHARACTER SET utf8mb4\n"
             "FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"'\n"
             "LINES TERMINATED BY '\\n'\n"

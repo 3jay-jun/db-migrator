@@ -4,11 +4,17 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from db_migrator.config.models import AppConfig, Dbms, SourceOnlyColumnAction
-from db_migrator.schema.common_types import CommonTypeKind
+from db_migrator.schema.common_types import CommonType
 from db_migrator.schema.dialect import qualified_table_name, quote_identifier
 from db_migrator.schema.models import ColumnSchema, RowData, TableSchema
 from db_migrator.schema.table_mapping import table_key
-from db_migrator.schema.type_mapping import common_type_to_mysql, common_type_to_postgres, mysql_type_to_common, postgres_type_to_common
+from db_migrator.schema.type_mapping import (
+    common_type_to_mysql,
+    common_type_to_postgres,
+    mysql_unsigned_integer_base,
+    parse_target_type_override,
+    render_column_type,
+)
 
 
 @dataclass(frozen=True)
@@ -47,10 +53,16 @@ class ColumnPlan:
     rename_column_ddls: tuple[str, ...] = ()
     type_change_ddls: tuple[str, ...] = ()
     add_column_ddls: tuple[str, ...] = ()
+    renamed_columns: tuple[tuple[str, str], ...] = ()
 
     @property
     def blocks_execution(self) -> bool:
         return bool(self.unresolved_target_columns)
+
+    @property
+    def write_table(self) -> TableSchema:
+        columns = tuple(column for column in self.target_table.columns if column.name in self.write_columns)
+        return replace(self.target_table, columns=columns)
 
     def transform_rows(self, rows: tuple[RowData, ...]) -> tuple[RowData, ...]:
         return tuple(self.transform_row(row) for row in rows)
@@ -98,10 +110,15 @@ def build_column_plan(*, config: AppConfig, source_table: TableSchema, target_ta
         for column_config in configured_columns.values()
         if column_config.source is not None and not column_config.skip
     }
+    declared_target_types = {
+        target_column: parse_target_type_override(config.target.dbms, column_config.target_type)
+        for target_column, column_config in configured_columns.items()
+        if column_config.target_type is not None
+    }
     invalid_target_type_columns = {
         target_column: column_config
         for target_column, column_config in configured_columns.items()
-        if column_config.target_type is not None and not _is_valid_target_type(config.target.dbms, column_config.target_type)
+        if target_column in declared_target_types and declared_target_types[target_column] is None
     }
     rename_columns = {
         column_config.source: target_column
@@ -113,12 +130,9 @@ def build_column_plan(*, config: AppConfig, source_table: TableSchema, target_ta
         and target_column not in invalid_target_type_columns
     }
     configured_add_columns = tuple(
-        replace(
-            source_columns[column_config.source],
-            name=target_column,
-            source_type=column_config.target_type or source_columns[column_config.source].source_type,
-            common_type=_common_type_for_target_type(config.target.dbms, column_config.target_type) or source_columns[column_config.source].common_type,
-            ordinal_position=len(base_target_columns) + index,
+        _with_configured_target_type(
+            replace(source_columns[column_config.source], name=target_column, ordinal_position=len(base_target_columns) + index),
+            declared_target_types.get(target_column),
         )
         for index, (target_column, column_config) in enumerate(configured_columns.items(), start=1)
         if target_column not in target_column_names
@@ -142,11 +156,17 @@ def build_column_plan(*, config: AppConfig, source_table: TableSchema, target_ta
         replace(column, name=rename_columns[column.name]) if column.name in rename_columns else column
         for column in base_target_columns
     )
-    target_columns = renamed_target_columns + configured_add_columns + default_source_only_add_columns
+    configured_target_columns = tuple(
+        _with_configured_target_type(column, declared_target_types.get(column.name))
+        for column in renamed_target_columns
+    )
+    target_columns = configured_target_columns + configured_add_columns + default_source_only_add_columns
     target_table = replace(
         target_table,
         columns=target_columns,
         primary_key=_rename_primary_key(target_table.primary_key, rename_columns),
+        indexes=tuple(replace(index, columns=_renamed_columns(index.columns, rename_columns)) for index in target_table.indexes),
+        foreign_keys=tuple(replace(fk, columns=_renamed_columns(fk.columns, rename_columns)) for fk in target_table.foreign_keys),
     )
     used_source_columns: set[str] = set()
     read_columns: list[str] = []
@@ -192,10 +212,12 @@ def build_column_plan(*, config: AppConfig, source_table: TableSchema, target_ta
                 config.target.dbms,
                 source_columns[source_column],
                 original_target_column,
-                column_config.target_type if column_config is not None else None,
+                target_column.target_type_override,
             ):
                 type_change_ddls.append(
-                    _alter_table_change_type_ddl(config.target.dbms, target_table, target_column.name, source_columns[source_column], column_config.target_type if column_config is not None else None)
+                    _alter_table_change_type_ddl(
+                        config.target.dbms, target_table, target_column.name, source_columns[source_column], target_column.target_type_override,
+                    )
                 )
             continue
 
@@ -263,6 +285,7 @@ def build_column_plan(*, config: AppConfig, source_table: TableSchema, target_ta
             _alter_table_add_column_ddl(config.target.dbms, target_table, column)
             for column in configured_add_columns + default_source_only_add_columns
         ),
+        renamed_columns=tuple(rename_columns.items()),
     )
 
 
@@ -325,6 +348,8 @@ def _alter_table_change_type_ddl(target_dbms: Dbms, target_table: TableSchema, t
 
 def _requires_type_change(target_dbms: Dbms, source_column: ColumnSchema, target_column: ColumnSchema, target_type_override: str | None) -> bool:
     if target_type_override is not None:
+        if target_dbms in {Dbms.MYSQL, Dbms.MARIADB} and (unsigned_base := mysql_unsigned_integer_base(target_type_override)):
+            return unsigned_base != mysql_unsigned_integer_base(target_column.source_type)
         return _normalize_type(target_type_override) != _normalize_type(target_column.source_type)
     source_type = source_column.common_type
     target_type = target_column.common_type
@@ -341,16 +366,14 @@ def _requires_type_change(target_dbms: Dbms, source_column: ColumnSchema, target
     )
 
 
-def _common_type_for_target_type(target_dbms: Dbms, target_type: str | None):
+def _with_configured_target_type(
+    column: ColumnSchema,
+    target_type: tuple[str, CommonType] | None,
+) -> ColumnSchema:
     if target_type is None:
-        return None
-    if target_dbms in {Dbms.MYSQL, Dbms.MARIADB}:
-        return mysql_type_to_common(target_type)
-    return postgres_type_to_common(target_type)
-
-
-def _is_valid_target_type(target_dbms: Dbms, target_type: str) -> bool:
-    return _common_type_for_target_type(target_dbms, target_type).kind is not CommonTypeKind.UNKNOWN
+        return column
+    sql_type, common_type = target_type
+    return replace(column, source_type=sql_type, common_type=common_type, target_type_override=sql_type)
 
 
 def _normalize_type(value: str) -> str:
@@ -360,10 +383,13 @@ def _normalize_type(value: str) -> str:
 def _rename_primary_key(primary_key, rename_columns: dict[str, str]):
     if primary_key is None:
         return None
-    return replace(primary_key, columns=tuple(rename_columns.get(column, column) for column in primary_key.columns))
+    return replace(primary_key, columns=_renamed_columns(primary_key.columns, rename_columns))
+
+
+def _renamed_columns(columns: tuple[str, ...], renames: dict[str, str]) -> tuple[str, ...]:
+    return tuple(renames.get(column, column) for column in columns)
 
 
 def _target_type(target_dbms: Dbms, column: ColumnSchema) -> str:
-    if target_dbms in {Dbms.MYSQL, Dbms.MARIADB}:
-        return common_type_to_mysql(column.common_type)
-    return common_type_to_postgres(column.common_type)
+    mapper = common_type_to_mysql if target_dbms in {Dbms.MYSQL, Dbms.MARIADB} else common_type_to_postgres
+    return render_column_type(column, mapper)

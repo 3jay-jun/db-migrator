@@ -1,5 +1,9 @@
-from pathlib import Path
+import gc
+import shutil
 import sqlite3
+from contextlib import closing
+from pathlib import Path
+from queue import Queue
 
 import pytest
 
@@ -13,13 +17,16 @@ from db_migrator.config.models import (
     TargetEnvironment,
     TableRunConfig,
 )
+from db_migrator.core.cancellation import CancellationToken
 from db_migrator.core.ddl_execution import DdlExecutionBlocked, execute_schema_ddl
+from db_migrator.core.events import EventType, QueueEventPublisher
 from db_migrator.core.existing_table_policy import build_existing_table_execution_plan
 from db_migrator.schema.column_plan import build_column_plan
 from db_migrator.schema.common_types import CommonType, CommonTypeKind, TypePolicy
 from db_migrator.schema.models import ColumnSchema, PrimaryKey, SchemaSnapshot, TableRef, TableSchema
 from db_migrator.schema.schema_pair import ResolvedTablePair, SchemaOrigin, SchemaPairPlan
 from db_migrator.schema.snapshot_io import load_schema_snapshot_from_json
+from db_migrator.schema.type_mapping import mysql_type_to_common
 
 
 class FakeDdlExecutor:
@@ -43,6 +50,27 @@ class FakeDdlExecutor:
     def drop_table(self, table_schema) -> ExecutionResult:
         self.dropped_tables.append(table_schema.ref.name)
         return ExecutionResult(success=True, message="dropped")
+
+
+def test_cancel_during_overwrite_finishes_the_current_table_before_stopping(tmp_path: Path) -> None:
+    snapshot = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json"))
+    token = CancellationToken()
+
+    class CancelAfterDrop(FakeDdlExecutor):
+        def drop_table(self, table_schema: TableSchema) -> ExecutionResult:
+            result = super().drop_table(table_schema)
+            token.request()
+            return result
+
+    executor = CancelAfterDrop(existing_tables={table.ref.name for table in snapshot.tables})
+    with pytest.raises(KeyboardInterrupt, match="Operation cancelled"):
+        execute_schema_ddl(
+            config=AppConfig(migration=MigrationConfig(existing_table_policy=ExistingTablePolicy.OVERWRITE)),
+            snapshot=snapshot, executor=executor, report_output_path=tmp_path / "ddl.json", cancellation=token,
+        )
+
+    assert len(executor.dropped_tables) == len(executor.executed_ddls) == 1
+    assert f".`{executor.dropped_tables[0]}`" in executor.executed_ddls[0]
 
 
 def test_execute_schema_ddl_creates_missing_tables(tmp_path: Path) -> None:
@@ -189,6 +217,90 @@ def test_overwrite_create_uses_column_plan_target_table_for_source_only_columns(
     assert "`legacy_code` longtext NOT NULL" in executor.executed_ddls[0]
 
 
+def test_overwrite_recreates_from_source_mapped_type_instead_of_stale_target_type(tmp_path: Path) -> None:
+    source_table = TableSchema(
+        ref=TableRef(schema="legacy", name="settings"),
+        columns=(
+            ColumnSchema(
+                name="enabled",
+                source_type="bit(1)",
+                common_type=mysql_type_to_common("bit(1)"),
+                nullable=False,
+                default=None,
+                is_generated=False,
+                generation_expression=None,
+                ordinal_position=1,
+            ),
+        ),
+    )
+    existing_target = TableSchema(
+        ref=TableRef(schema="target_db", name="settings"),
+        columns=(
+            ColumnSchema(
+                name="enabled",
+                source_type="longtext",
+                common_type=CommonType(CommonTypeKind.TEXT, TypePolicy.AUTO_CONVERT, source_type="longtext"),
+                nullable=False,
+                default=None,
+                is_generated=False,
+                generation_expression=None,
+                ordinal_position=1,
+            ),
+        ),
+    )
+    config = AppConfig(migration=MigrationConfig(existing_table_policy=ExistingTablePolicy.OVERWRITE))
+    existing_plan = build_column_plan(config=config, source_table=source_table, target_table=existing_target)
+    create_plan = build_column_plan(config=config, source_table=source_table, target_table=source_table)
+    execution_plan = build_existing_table_execution_plan(
+        SchemaPairPlan(
+            pairs=(
+                ResolvedTablePair(
+                    source_table=source_table,
+                    target_table=existing_target,
+                    schema_origin=SchemaOrigin.TARGET_EXISTING,
+                    column_plan=existing_plan,
+                    create_column_plan=create_plan,
+                ),
+            )
+        ),
+        ExistingTablePolicy.OVERWRITE,
+    )
+    executor = FakeDdlExecutor(existing_tables={"settings"})
+
+    execute_schema_ddl(
+        config=config,
+        snapshot=execution_plan.ddl_snapshot,
+        executor=executor,
+        report_output_path=tmp_path / "ddl-execution.json",
+        execution_plan=execution_plan,
+    )
+
+    assert "`enabled` tinyint(1) NOT NULL" in executor.executed_ddls[0]
+    assert "longtext" not in executor.executed_ddls[0]
+
+
+def test_execute_schema_ddl_publishes_live_table_progress(tmp_path: Path) -> None:
+    snapshot = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json"))
+    events: Queue = Queue()
+
+    execute_schema_ddl(
+        config=AppConfig(),
+        snapshot=snapshot,
+        executor=FakeDdlExecutor(),
+        report_output_path=tmp_path / "ddl-execution.json",
+        event_publisher=QueueEventPublisher(events),
+    )
+
+    published = []
+    while not events.empty():
+        published.append(events.get_nowait())
+    assert published[0].type is EventType.DDL_STARTED
+    assert sum(event.type is EventType.DDL_TABLE_STARTED for event in published) == 2
+    assert published[-1].type is EventType.DDL_COMPLETED
+    assert published[-1].progress is not None
+    assert published[-1].progress.completed_units == 2
+
+
 def test_execute_schema_ddl_applies_configured_new_target_column_candidates(tmp_path: Path) -> None:
     source_table = _table("public", "users", ("id", "legacy_code"))
     target_table = _table("public", "users", ("id",))
@@ -327,24 +439,35 @@ def test_execute_schema_ddl_overwrites_existing_table_and_writes_audit_log(tmp_p
         migration=MigrationConfig(existing_table_policy=ExistingTablePolicy.OVERWRITE),
     )
     executor = FakeDdlExecutor(existing_tables={"users"})
+    audit_dir = tmp_path / "overwrite"
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        summary = execute_schema_ddl(
+            config=config,
+            snapshot=snapshot,
+            executor=executor,
+            report_output_path=audit_dir / "ddl-execution.json",
+        )
 
-    summary = execute_schema_ddl(
-        config=config,
-        snapshot=snapshot,
-        executor=executor,
-        report_output_path=tmp_path / "ddl-execution.json",
-    )
+        assert summary.allowed is True
+        assert executor.dropped_tables == ["users"]
+        assert len(executor.executed_ddls) == 2
+        with closing(sqlite3.connect(audit_dir / "overwrite-audit.sqlite")) as connection:
+            runs = connection.execute(
+                "select job_id, status, table_count, finished_at is not null from overwrite_runs"
+            ).fetchall()
+            actions = connection.execute(
+                "select source_table, action, status from overwrite_table_actions order by id"
+            ).fetchall()
+        assert runs == [("db-migration-job", "completed", 1, 1)]
+        assert actions == [("users", "drop", "completed"), ("users", "create", "completed")]
 
-    assert summary.allowed is True
-    assert executor.dropped_tables == ["users"]
-    assert len(executor.executed_ddls) == 2
-    with sqlite3.connect(tmp_path / "overwrite-audit.sqlite") as connection:
-        runs = connection.execute("select job_id, status, table_count from overwrite_runs").fetchall()
-        actions = connection.execute("select source_table, action, status from overwrite_table_actions").fetchall()
-    assert runs == [("db-migration-job", "completed", 1)]
-    assert ("users", "drop", "completed") in actions
-    assert ("users", "create", "completed") in actions
-    assert ("orders", "create", "completed") not in actions
+        shutil.rmtree(audit_dir)
+        assert not audit_dir.exists()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 def test_execute_schema_ddl_never_applies_foreign_keys_even_when_enabled(tmp_path: Path) -> None:

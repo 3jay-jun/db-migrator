@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Dbms(StrEnum):
@@ -86,6 +86,14 @@ class SourceConfig(BaseModel):
     user: str = Field(default="readonly_user", min_length=1)
     password: str | None = None
     tunnel: SshTunnelConfig = Field(default_factory=SshTunnelConfig)
+
+    @model_validator(mode="after")
+    def default_mysql_schema_to_database(self) -> "SourceConfig":
+        if self.dbms in {Dbms.MYSQL, Dbms.MARIADB} and (
+            "schema_name" not in self.model_fields_set or not self.schema_name.strip()
+        ):
+            self.schema_name = self.database
+        return self
 
 
 class TargetConfig(BaseModel):

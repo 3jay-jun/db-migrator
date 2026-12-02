@@ -12,7 +12,7 @@ def test_index_policy_defaults_simple_index_to_post_data() -> None:
     assert decisions[0].timing == "post_data"
     assert decisions[0].auto_convertible is True
     assert "CREATE INDEX" in (decisions[0].ddl or "")
-    assert "`target`.`users`" in (decisions[0].ddl or "")
+    assert "`public`.`users`" in (decisions[0].ddl or "")
 
 
 def test_index_policy_uses_pre_data_for_incremental_unique_key_without_primary_key() -> None:

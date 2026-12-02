@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 from db_migrator.schema.models import IndexSchema, TableSchema
@@ -35,6 +36,23 @@ def test_table_selection_falls_back_to_unique_index_for_keys() -> None:
     assert stable_order_columns(unique_email_users, ("id", "email")) == ("id", "email")
     assert key_columns_for_resume(unique_email_users, ("id", "email")) == ("email",)
     assert key_columns_for_upsert(unique_email_users) == ("email",)
+
+
+def test_resume_key_requires_all_columns_and_non_nullable_unique_index() -> None:
+    users = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json")).tables[0]
+    table = replace(
+        users,
+        primary_key=None,
+        columns=tuple(replace(column, nullable=True) if column.name == "email" else column for column in users.columns),
+        indexes=(
+            IndexSchema("partial_id_key", ("id",), unique=True, auto_create_candidate=False),
+            IndexSchema("nullable_email_key", ("email",), unique=True),
+            IndexSchema("composite_key", ("created_at", "id"), unique=True),
+        ),
+    )
+
+    assert key_columns_for_resume(table, ("id", "email")) == ()
+    assert key_columns_for_resume(table, ("email", "id", "created_at")) == ("created_at", "id")
 
 
 def test_table_selection_excludes_generated_columns() -> None:

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
+from db_migrator.config.models import Dbms
 from db_migrator.schema.common_types import (
     CommonType,
     CommonTypeKind,
     SchemaWarning,
     TypePolicy,
 )
+from db_migrator.schema.models import ColumnSchema
 
 
 _VARCHAR_PATTERN = re.compile(r"^(?:character varying|varchar)\((?P<length>\d+)\)$")
@@ -16,10 +19,14 @@ _NUMERIC_PATTERN = re.compile(r"^(?:numeric|decimal)\((?P<precision>\d+),(?P<sca
 _MYSQL_INT_PATTERN = re.compile(
     r"^(?P<base>tinyint|smallint|mediumint|int|integer|bigint)(?:\((?P<display_width>\d+)\))?(?P<unsigned> unsigned)?$"
 )
+_MYSQL_BOOLEAN_BIT_PATTERN = re.compile(r"^bit(?:\(1\))?$")
 _MYSQL_TEXT_PATTERN = re.compile(r"^(?:tinytext|text|mediumtext|longtext)$")
 _MYSQL_BINARY_PATTERN = re.compile(r"^(?:binary|varbinary|tinyblob|blob|mediumblob|longblob)$")
 _TEMPORAL_PRECISION_PATTERN = re.compile(
     r"^(?P<base>timestamp with time zone|timestamp without time zone|timestamp|timestamptz|time with time zone|time without time zone|time|timetz)\((?P<precision>\d+)\)$"
+)
+_POSTGRES_TEMPORAL_DDL_PATTERN = re.compile(
+    r"^(?P<kind>timestamp|time)\((?P<precision>\d+)\)(?P<zone> (?:with|without) time zone)$"
 )
 _MYSQL_TEMPORAL_PRECISION_PATTERN = re.compile(
     r"^(?P<base>datetime|timestamp|time)\((?P<precision>\d+)\)$"
@@ -28,6 +35,7 @@ _MYSQL_TEMPORAL_PRECISION_PATTERN = re.compile(
 
 def postgres_type_to_common(source_type: str, *, is_generated: bool = False) -> CommonType:
     normalized_type = _normalize_source_type(source_type)
+    normalized_type = _POSTGRES_TEMPORAL_DDL_PATTERN.sub(r"\g<kind>\g<zone>(\g<precision>)", normalized_type)
     base_type = _map_normalized_postgres_type(normalized_type)
 
     return _with_generated_column_warning(base_type, is_generated=is_generated)
@@ -126,6 +134,58 @@ def common_type_to_postgres(common_type: CommonType) -> str:
             return "uuid"
         case CommonTypeKind.UNKNOWN:
             return "text"
+
+
+def parse_target_type_override(target_dbms: Dbms, value: str) -> tuple[str, CommonType] | None:
+    """Resolve an explicitly configured native type before any DDL is executed."""
+    sql_type = _normalize_source_type(value)
+    if target_dbms is Dbms.POSTGRESQL:
+        # PostgreSQL catalog metadata puts precision after the zone qualifier; SQL puts it before.
+        common_type = postgres_type_to_common(sql_type)
+        if match := _TEMPORAL_PRECISION_PATTERN.fullmatch(common_type.source_type or ""):
+            base = match.group("base")
+            name, _, zone = base.partition(" ")
+            sql_type = f"{name}({match.group('precision')})" + (f" {zone}" if zone else "")
+        if common_type.length == 0:
+            return None
+    else:
+        common_type = mysql_type_to_common(sql_type)
+        if sql_type == "varbinary":
+            return None
+    if common_type.requires_manual_review or common_type.kind is CommonTypeKind.UNKNOWN:
+        return None
+    return sql_type, common_type
+
+
+def render_column_type(column: ColumnSchema, default_mapper: Callable[[CommonType], str]) -> str:
+    return column.target_type_override or default_mapper(column.common_type)
+
+
+def mysql_unsigned_integer_base(value: str) -> str | None:
+    """Identify the native unsigned type independently of display width."""
+    match = _MYSQL_INT_PATTERN.fullmatch(_normalize_source_type(value))
+    if match is None or not match.group("unsigned"):
+        return None
+    base = match.group("base")
+    return "int" if base == "integer" else base
+
+
+def expected_target_column_type(target_dbms: Dbms, column: ColumnSchema) -> CommonType:
+    """Return the catalog type expected from the generated target DDL."""
+    if target_dbms is Dbms.POSTGRESQL:
+        sql_type = render_column_type(column, common_type_to_postgres)
+        if column.common_type.kind in {CommonTypeKind.TIME, CommonTypeKind.DATETIME} and "(" not in sql_type:
+            sql_type = f"{sql_type}(6)"
+        return postgres_type_to_common(sql_type)
+
+    sql_type = render_column_type(column, common_type_to_mysql)
+    if sql_type in {"decimal", "numeric"}:
+        sql_type = "decimal(10,0)"
+    if sql_type in {"datetime(0)", "time(0)"}:
+        sql_type = sql_type.removesuffix("(0)")
+    if target_dbms is Dbms.MARIADB and sql_type == "json":
+        sql_type = "longtext"
+    return mysql_type_to_common(sql_type)
 
 
 def _normalize_source_type(source_type: str) -> str:
@@ -286,6 +346,13 @@ def _map_normalized_mysql_type(normalized_type: str) -> CommonType:
         return _map_mysql_temporal_type(
             temporal_match.group("base"),
             precision=int(temporal_match.group("precision")),
+        )
+
+    if _MYSQL_BOOLEAN_BIT_PATTERN.match(normalized_type):
+        return CommonType(
+            kind=CommonTypeKind.BOOLEAN,
+            policy=TypePolicy.AUTO_CONVERT,
+            source_type=normalized_type,
         )
 
     if int_match := _MYSQL_INT_PATTERN.match(normalized_type):
