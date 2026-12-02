@@ -4,18 +4,20 @@ import json
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timezone
-from typing import Callable, Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 from uuid import UUID
 
 from db_migrator.adapters.base import DdlResult, ExecutionResult
+from db_migrator.adapters.commit_receipts import COMMIT_RECEIPT_TABLE, SqlCommitReceipts
 from db_migrator.adapters.connection_reuse import ReusableConnection
-from db_migrator.adapters.error_detail import connection_test_failure_message, safe_error_detail
+from db_migrator.adapters.error_detail import connection_test_failure_message, safe_error_detail, upsert_key_conflict_message
 from db_migrator.config.models import Dbms, SourceConfig, TargetConfig, WatermarkConfig
 from db_migrator.schema.common_types import CommonType, CommonTypeKind
 from db_migrator.schema.models import (
     ColumnSchema,
     CursorStrategy,
     ForeignKeySchema,
+    ReferentialAction,
     IndexSchema,
     PrimaryKey,
     ReadCursor,
@@ -27,11 +29,12 @@ from db_migrator.schema.models import (
     SchemaSnapshot,
     TableRef,
     TableSchema,
+    WatermarkPartition,
     WriteResult,
 )
-from db_migrator.schema.dialect import qualified_table_name, quote_mysql_identifier
+from db_migrator.schema.dialect import qualified_table_name, quote_mysql_identifier, watermark_where_clause
 from db_migrator.schema.table_selection import writable_columns as schema_writable_columns
-from db_migrator.schema.type_mapping import common_type_to_mysql, mysql_type_to_common
+from db_migrator.schema.type_mapping import common_type_to_mysql, mysql_type_to_common, render_column_type
 
 
 _MYSQL_RESERVED_WORDS = {
@@ -54,6 +57,12 @@ _MYSQL_RESERVED_WORDS = {
     "update",
     "where",
 }
+
+
+def _mysql_metadata_rows(cursor: Any) -> Iterator[dict[str, object]]:
+    """Normalize information_schema field names across MySQL and MariaDB drivers."""
+    for row in cursor.fetchall():
+        yield {str(column_name).lower(): value for column_name, value in row.items()}
 
 
 class MySqlAdapterError(RuntimeError):
@@ -108,6 +117,8 @@ class MySqlSourceAdapter:
         grouped_columns: dict[str, list[ColumnSchema]] = defaultdict(list)
         for row in columns:
             table_name = str(row["table_name"])
+            if table_name.casefold() == COMMIT_RECEIPT_TABLE:
+                continue
             source_type = _format_mysql_source_type(row)
             extra = str(row["extra"]).upper()
             is_generated = "GENERATED" in extra
@@ -224,13 +235,15 @@ class MySqlSourceAdapter:
         columns: tuple[str, ...],
         watermark: WatermarkConfig,
         batch_size: int,
+        *,
+        partition: WatermarkPartition = WatermarkPartition.WINDOW,
     ) -> Iterator[RowBatch]:
         if batch_size <= 0:
             raise MySqlAdapterError("batch_size must be greater than zero.")
 
         column_sql = ", ".join(quote_mysql_identifier(column) for column in columns)
         table_sql = qualify_mysql_table_ref(table)
-        where_sql, params = _mysql_watermark_where_clause(watermark)
+        where_sql, params = watermark_where_clause(Dbms.MYSQL, watermark, partition)
         query = f"SELECT {column_sql} FROM {table_sql} {where_sql} ORDER BY {quote_mysql_identifier(watermark.column)}"
 
         try:
@@ -296,7 +309,7 @@ class MySqlSourceAdapter:
         """
         with connection.cursor() as cursor:
             cursor.execute(query, (schema,))
-            return list(cursor.fetchall())
+            return list(_mysql_metadata_rows(cursor))
 
     def _fetch_primary_keys(self, connection, schema: str) -> dict[str, list[str]]:
         query = """
@@ -311,7 +324,7 @@ class MySqlSourceAdapter:
         primary_keys: dict[str, list[str]] = defaultdict(list)
         with connection.cursor() as cursor:
             cursor.execute(query, (schema,))
-            for row in cursor.fetchall():
+            for row in _mysql_metadata_rows(cursor):
                 primary_keys[str(row["table_name"])].append(str(row["column_name"]))
         return primary_keys
 
@@ -332,7 +345,7 @@ class MySqlSourceAdapter:
         indexes: dict[str, list[IndexSchema]] = defaultdict(list)
         with connection.cursor() as cursor:
             cursor.execute(query, (schema,))
-            for row in cursor.fetchall():
+            for row in _mysql_metadata_rows(cursor):
                 raw_columns = str(row["column_names"] or "")
                 columns = tuple(column for column in raw_columns.split("\x1f") if column)
                 index_type = str(row["index_type"] or "")
@@ -352,40 +365,43 @@ class MySqlSourceAdapter:
     def _fetch_foreign_keys(self, connection, schema: str) -> dict[str, list[ForeignKeySchema]]:
         query = """
             select
-                constraint_name,
-                table_name,
-                column_name,
-                referenced_table_schema,
-                referenced_table_name,
-                referenced_column_name,
-                ordinal_position
-            from information_schema.key_column_usage
-            where table_schema = %s
-              and referenced_table_name is not null
-            order by table_name, constraint_name, ordinal_position
+                kcu.constraint_name, kcu.table_name, kcu.column_name,
+                kcu.referenced_table_schema, kcu.referenced_table_name, kcu.referenced_column_name,
+                rc.delete_rule, rc.update_rule
+            from information_schema.key_column_usage as kcu
+            join information_schema.referential_constraints as rc
+              on rc.constraint_schema = kcu.constraint_schema
+             and rc.constraint_name = kcu.constraint_name
+             and rc.table_name = kcu.table_name
+            where kcu.table_schema = %s and kcu.referenced_table_name is not null
+            order by kcu.table_name, kcu.constraint_name, kcu.ordinal_position
         """
-        grouped: dict[tuple[str, str, str, str], dict[str, list[str]]] = {}
+        grouped: dict[tuple[str, str, str, str, ReferentialAction, ReferentialAction], dict[str, list[str]]] = {}
         with connection.cursor() as cursor:
             cursor.execute(query, (schema,))
-            for row in cursor.fetchall():
+            for row in _mysql_metadata_rows(cursor):
                 key = (
                     str(row["table_name"]),
                     str(row["constraint_name"]),
                     str(row["referenced_table_schema"]),
                     str(row["referenced_table_name"]),
+                    ReferentialAction(str(row.get("delete_rule", "NO ACTION"))),
+                    ReferentialAction(str(row.get("update_rule", "NO ACTION"))),
                 )
                 grouped.setdefault(key, {"columns": [], "referenced_columns": []})
                 grouped[key]["columns"].append(str(row["column_name"]))
                 grouped[key]["referenced_columns"].append(str(row["referenced_column_name"]))
 
         foreign_keys: dict[str, list[ForeignKeySchema]] = defaultdict(list)
-        for (table_name, constraint_name, referenced_schema, referenced_table), values in grouped.items():
+        for (table_name, constraint_name, referenced_schema, referenced_table, on_delete, on_update), values in grouped.items():
             foreign_keys[table_name].append(
                 ForeignKeySchema(
                     name=constraint_name,
                     columns=tuple(values["columns"]),
                     referenced_table=TableRef(schema=referenced_schema, name=referenced_table),
                     referenced_columns=tuple(values["referenced_columns"]),
+                    on_delete=on_delete,
+                    on_update=on_update,
                 )
             )
         return foreign_keys
@@ -399,7 +415,7 @@ class MySqlSourceAdapter:
         """
         with connection.cursor() as cursor:
             cursor.execute(query, (schema,))
-            return {str(row["table_name"]): int(row["table_rows"] or 0) for row in cursor.fetchall()}
+            return {str(row["table_name"]): int(row["table_rows"] or 0) for row in _mysql_metadata_rows(cursor)}
 
     def _fetch_non_table_objects(self, connection, schema: str) -> list[SchemaObjectSummary]:
         objects: list[SchemaObjectSummary] = []
@@ -415,7 +431,7 @@ class MySqlSourceAdapter:
             )
             objects.extend(
                 SchemaObjectSummary(kind=SchemaObjectKind.VIEW, schema=str(row["table_schema"]), name=str(row["table_name"]))
-                for row in cursor.fetchall()
+                for row in _mysql_metadata_rows(cursor)
             )
             cursor.execute(
                 """
@@ -426,7 +442,7 @@ class MySqlSourceAdapter:
                 """,
                 (schema,),
             )
-            for row in cursor.fetchall():
+            for row in _mysql_metadata_rows(cursor):
                 routine_type = str(row["routine_type"]).lower()
                 kind = SchemaObjectKind.PROCEDURE if routine_type == "procedure" else SchemaObjectKind.FUNCTION
                 objects.append(SchemaObjectSummary(kind=kind, schema=str(row["routine_schema"]), name=str(row["routine_name"])))
@@ -446,7 +462,7 @@ class MySqlSourceAdapter:
                     name=str(row["trigger_name"]),
                     parent_table=TableRef(schema=str(row["event_object_schema"]), name=str(row["event_object_table"])),
                 )
-                for row in cursor.fetchall()
+                for row in _mysql_metadata_rows(cursor)
             )
         return objects
 
@@ -455,7 +471,11 @@ class MySqlTargetAdapter:
     def __init__(self, config: TargetConfig) -> None:
         self._config = config
         self._dml_connection = None
+        self._ddl_connection = ReusableConnection(lambda: self._connect())
         self._validation_connection = ReusableConnection(lambda: self._connect(), autocommit=True)
+        self.commit_receipts = SqlCommitReceipts(
+            config.dbms, self.execute_ddl, self._ensure_dml_connection, self._validation_connection.get,
+        )
 
     def test_connection(self) -> bool:
         try:
@@ -474,21 +494,23 @@ class MySqlTargetAdapter:
               and table_name = %s
         """
         try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(query, (self._config.database, table_schema.ref.name))
-                    return int(cursor.fetchone()[0]) > 0
+            connection = self._validation_connection.get()
+            with connection.cursor() as cursor:
+                cursor.execute(query, (self._table_database(table_schema.ref), table_schema.ref.name))
+                return int(cursor.fetchone()[0]) > 0
         except Exception as exc:
+            self._validation_connection.reset()
             raise MySqlAdapterError(f"Failed to check target table existence: {table_schema.ref.name}") from exc
 
     def execute_ddl(self, ddl: str) -> ExecutionResult:
         try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(ddl)
-                connection.commit()
+            connection = self._ddl_connection.get()
+            with connection.cursor() as cursor:
+                cursor.execute(ddl)
+            connection.commit()
             return ExecutionResult(success=True, message="DDL executed.")
         except Exception as exc:
+            self._ddl_connection.reset()
             raise MySqlAdapterError(
                 "Failed to execute target DDL. "
                 f"target_database={self._config.database} ddl={_compact_sql(ddl)} detail={safe_error_detail(exc)}"
@@ -507,10 +529,7 @@ class MySqlTargetAdapter:
             return WriteResult(success=True, rows_written=0, message="No rows to write.")
 
         writable_columns = schema_writable_columns(table_schema)
-        placeholders = ", ".join(["%s"] * len(writable_columns))
-        column_sql = ", ".join(quote_mysql_identifier(column) for column in writable_columns)
-        table_sql = self._qualified_table_name(table_schema)
-        sql = f"INSERT INTO {table_sql} ({column_sql}) VALUES ({placeholders})"
+        sql = _mysql_insert_sql(self._qualified_table_name(table_schema), writable_columns)
         values = [_mysql_row_values(table_schema, row, writable_columns) for row in rows]
 
         try:
@@ -530,20 +549,42 @@ class MySqlTargetAdapter:
             return WriteResult(success=True, rows_written=0, message="No rows to upsert.")
 
         writable_columns = schema_writable_columns(table_schema)
-        placeholders = ", ".join(["%s"] * len(writable_columns))
-        column_sql = ", ".join(quote_mysql_identifier(column) for column in writable_columns)
+        if not set(keys).issubset(writable_columns):
+            return WriteResult(success=False, rows_written=0, message="Upsert keys must be writable target columns.")
         table_sql = self._qualified_table_name(table_schema)
-        update_columns = tuple(column for column in writable_columns if column not in keys)
-        update_sql = _mysql_upsert_update_sql(update_columns, keys)
-        sql = f"INSERT INTO {table_sql} ({column_sql}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {update_sql}"
+        insert_sql = _mysql_insert_sql(table_sql, writable_columns)
+        match_sql = _mysql_key_match_predicate(keys)
+        lookup_sql = f"SELECT 1 FROM {table_sql} WHERE {match_sql} LIMIT 2 FOR UPDATE"
+        key_positions = tuple(writable_columns.index(key) for key in keys)
+        updates = tuple((index, quote_mysql_identifier(column)) for index, column in enumerate(writable_columns) if column not in keys)
+        assignments = ", ".join(f"{column} = %s" for _, column in updates)
+        update_sql = f"UPDATE {table_sql} SET {assignments} WHERE {match_sql}" if assignments else None
         values = [_mysql_row_values(table_schema, row, writable_columns) for row in rows]
+        if any(row[position] is None for row in values for position in key_positions):
+            return WriteResult(success=False, rows_written=0, message="Upsert key columns cannot contain NULL.")
 
+        sql = lookup_sql
         try:
             connection = self._ensure_dml_connection()
             with connection.cursor() as cursor:
-                cursor.executemany(sql, values)
+                # A duplicate on a different UNIQUE key must fail as an INSERT/UPDATE error.
+                for row in values:
+                    key_values = tuple(row[position] for position in key_positions)
+                    sql = lookup_sql
+                    cursor.execute(sql, key_values)
+                    matches = len(cursor.fetchall())
+                    if matches > 1:
+                        return WriteResult(success=False, rows_written=0, message="Upsert key matches multiple target rows.")
+                    if matches == 0:
+                        sql = insert_sql
+                        cursor.execute(sql, row)
+                    elif update_sql is not None:
+                        sql = update_sql
+                        cursor.execute(sql, tuple(row[index] for index, _ in updates) + key_values)
             return WriteResult(success=True, rows_written=len(rows), message="Batch upserted.")
         except Exception as exc:
+            if exc.args[:1] == (1062,):
+                raise MySqlAdapterError(upsert_key_conflict_message(table_schema.ref, keys)) from exc
             raise MySqlAdapterError(
                 _mysql_write_error_message(self._config, "upsert target batch", table_schema, sql, writable_columns, len(rows), exc)
             ) from exc
@@ -563,7 +604,7 @@ class MySqlTargetAdapter:
             return {_result_row_key(_result_row_dict(row, writable_columns), keys): _result_row_dict(row, writable_columns) for row in fetched_rows}
         except Exception as exc:
             raise MySqlAdapterError(
-                f"Failed to fetch target rows for sync comparison: {table_schema.ref.name}. detail={safe_error_detail(exc)}"
+                f"Failed to fetch target rows for comparison: {table_schema.ref.name}. detail={safe_error_detail(exc)}"
             ) from exc
 
     def count_rows(self, table: TableRef) -> int:
@@ -667,7 +708,12 @@ class MySqlTargetAdapter:
         if self._dml_connection is not None:
             self._dml_connection.commit()
 
+    def rollback(self) -> None:
+        if self._dml_connection is not None:
+            self._dml_connection.rollback()
+
     def close(self) -> None:
+        self._ddl_connection.close()
         self._validation_connection.close()
         if self._dml_connection is not None:
             self._dml_connection.close()
@@ -694,10 +740,13 @@ class MySqlTargetAdapter:
         return self._dml_connection
 
     def _qualified_table_name(self, table_schema: TableSchema) -> str:
-        return qualify_mysql_table_name(table_schema, target_database=self._config.database)
+        return self._qualified_table_ref(table_schema.ref)
 
     def _qualified_table_ref(self, table: TableRef) -> str:
-        return qualify_mysql_table_ref(table, target_database=self._config.database)
+        return qualify_mysql_table_ref(table, target_database=self._table_database(table))
+
+    def _table_database(self, table: TableRef) -> str:
+        return table.schema or self._config.database
 
 
 class MySqlDdlGenerator:
@@ -727,7 +776,7 @@ class MySqlDdlGenerator:
         return DdlResult(table_name=table_name, ddl=ddl, warnings=warnings)
 
     def _column_definition(self, column: ColumnSchema) -> str:
-        column_type = self._target_type_mapper(column.common_type)
+        column_type = render_column_type(column, self._target_type_mapper)
         null_sql = "NULL" if column.nullable else "NOT NULL"
         auto_increment_sql = " AUTO_INCREMENT" if column.auto_increment else ""
         return f"  {quote_mysql_identifier(column.name)} {column_type} {null_sql}{auto_increment_sql}"
@@ -789,6 +838,14 @@ def _mysql_row_values(table_schema: TableSchema, row: RowData, columns: tuple[st
 def _mysql_cell_value(value: object, column: ColumnSchema) -> object:
     if value is None:
         return None
+    if column.common_type.kind is CommonTypeKind.BOOLEAN:
+        if isinstance(value, memoryview):
+            value = value.tobytes()
+        if isinstance(value, (bytes, bytearray)):
+            return int.from_bytes(value, byteorder="big")
+        if isinstance(value, bool):
+            return int(value)
+        return value
     if column.common_type.kind is CommonTypeKind.JSON:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) if isinstance(value, (dict, list)) else value
     if column.common_type.kind is CommonTypeKind.UUID:
@@ -814,41 +871,24 @@ def _format_mysql_source_type(row: dict) -> str:
     return data_type
 
 
-def _mysql_watermark_where_clause(watermark: WatermarkConfig) -> tuple[str, tuple[str, ...]]:
-    clauses = []
-    params = []
-    column = quote_mysql_identifier(watermark.column)
-    if watermark.start_value is not None:
-        clauses.append(f"{column} >= %s")
-        params.append(watermark.start_value)
-    if watermark.end_value is not None:
-        clauses.append(f"{column} < %s")
-        params.append(watermark.end_value)
-    if not clauses:
-        return "", ()
-    return "WHERE " + " AND ".join(clauses), tuple(params)
-
-
 def needs_mysql_identifier_warning(identifier: str) -> bool:
     normalized = identifier.lower()
     return normalized in _MYSQL_RESERVED_WORDS or normalized != identifier or not identifier.isidentifier()
 
 
-def _mysql_upsert_update_sql(update_columns: tuple[str, ...], keys: tuple[str, ...]) -> str:
-    columns = update_columns or keys[:1]
-    return ", ".join(
-        f"{quote_mysql_identifier(column)} = VALUES({quote_mysql_identifier(column)})"
-        for column in columns
-    )
+def _mysql_insert_sql(table_sql: str, columns: tuple[str, ...]) -> str:
+    column_sql = ", ".join(quote_mysql_identifier(column) for column in columns)
+    placeholders = ", ".join(["%s"] * len(columns))
+    return f"INSERT INTO {table_sql} ({column_sql}) VALUES ({placeholders})"
+
+
+def _mysql_key_match_predicate(keys: tuple[str, ...]) -> str:
+    return " AND ".join(f"{quote_mysql_identifier(key)} = %s" for key in keys)
 
 
 def _mysql_key_lookup_predicate(keys: tuple[str, ...], rows: tuple[RowData, ...]) -> tuple[str, tuple[object, ...]]:
-    row_predicates: list[str] = []
-    params: list[object] = []
-    for row in rows:
-        row_predicates.append("(" + " AND ".join(f"{quote_mysql_identifier(key)} = %s" for key in keys) + ")")
-        params.extend(row.get(key) for key in keys)
-    return " OR ".join(row_predicates), tuple(params)
+    predicate = f"({_mysql_key_match_predicate(keys)})"
+    return " OR ".join(predicate for _ in rows), tuple(row.get(key) for row in rows for key in keys)
 
 
 def _result_row_key(row: RowData, keys: tuple[str, ...]) -> tuple[object, ...]:

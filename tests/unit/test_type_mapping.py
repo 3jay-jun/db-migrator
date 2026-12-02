@@ -80,3 +80,18 @@ def test_mysql_json_maps_to_postgres_jsonb() -> None:
     assert common_type.kind is CommonTypeKind.JSON
     assert common_type.policy is TypePolicy.AUTO_CONVERT
     assert common_type_to_postgres(common_type) == "jsonb"
+
+
+def test_mysql_bit_one_maps_to_boolean_and_mysql_tinyint() -> None:
+    common_type = mysql_type_to_common("bit(1)")
+
+    assert common_type.kind is CommonTypeKind.BOOLEAN
+    assert common_type.policy is TypePolicy.AUTO_CONVERT
+    assert common_type_to_mysql(common_type) == "tinyint(1)"
+
+
+def test_mysql_multi_bit_value_is_not_treated_as_boolean() -> None:
+    common_type = mysql_type_to_common("bit(8)")
+
+    assert common_type.kind is CommonTypeKind.UNKNOWN
+    assert common_type.policy is TypePolicy.MANUAL_REVIEW

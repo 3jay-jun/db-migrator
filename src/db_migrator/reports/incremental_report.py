@@ -6,14 +6,14 @@ from dataclasses import asdict
 from html import escape
 from pathlib import Path
 
-from db_migrator.core.incremental import IncrementalMigrationReport
+from db_migrator.core.incremental import IncrementalMigrationReport, IncrementalTableResult
 from db_migrator.reports.labels import result_label, status_label
 
 
 def write_incremental_report(report: IncrementalMigrationReport, output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "summary.json").write_text(
-        json.dumps(asdict(report), ensure_ascii=False, indent=2),
+        json.dumps({"status": report.status, **asdict(report)}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     _write_tables_csv(report, output_dir / "tables.csv")
@@ -34,6 +34,9 @@ def _write_tables_csv(report: IncrementalMigrationReport, output_path: Path) -> 
                 "watermark_column",
                 "watermark_range",
                 "upsert_keys",
+                "null_watermark_gaps",
+                "before_start_gaps",
+                "watermark_rows_repaired",
                 "message",
             ]
         )
@@ -48,6 +51,9 @@ def _write_tables_csv(report: IncrementalMigrationReport, output_path: Path) -> 
                     table.watermark_column,
                     _watermark_range_label(table),
                     _upsert_keys_label(table),
+                    table.null_watermark_gaps,
+                    table.before_start_gaps,
+                    table.watermark_rows_repaired,
                     table.message,
                 ]
             )
@@ -58,7 +64,7 @@ def _write_html(report: IncrementalMigrationReport, output_path: Path) -> None:
     if not rows:
         rows = """
           <tr>
-            <td colspan="9" class="empty-state">증분 이관 대상 테이블이 없습니다.</td>
+            <td colspan="10" class="empty-state">증분 이관 대상 테이블이 없습니다.</td>
           </tr>
         """
     html = f"""<!doctype html>
@@ -225,7 +231,7 @@ def _write_html(report: IncrementalMigrationReport, output_path: Path) -> None:
         <p>이번 증분 실행에서 어떤 watermark 범위를 읽었고 어떤 upsert 기준으로 target에 반영했는지 확인하는 리포트입니다.</p>
       </div>
       <div class="summary-grid">
-        <div class="metric"><span>증분 이관 결과</span><strong>{escape(result_label(_report_status(report)))}</strong></div>
+        <div class="metric"><span>증분 이관 결과</span><strong>{escape(result_label(report.status))}</strong></div>
         <div class="metric"><span>반영 행 수</span><strong>{report.rows_upserted}</strong></div>
         <div class="metric"><span>대상 테이블 수</span><strong>{len(report.tables)}</strong></div>
         <div class="metric"><span>건너뛴 테이블 수</span><strong>{_skipped_table_count(report)}</strong></div>
@@ -238,13 +244,14 @@ def _write_html(report: IncrementalMigrationReport, output_path: Path) -> None:
         <thead>
           <tr>
             <th style="width: 10%;">스키마</th>
-            <th style="width: 16%;">테이블명</th>
+            <th style="width: 14%;">테이블명</th>
             <th style="width: 10%;">상태</th>
             <th style="width: 10%;">반영 행 수</th>
             <th style="width: 8%;">배치 수</th>
-            <th style="width: 14%;">증분 기준 컬럼</th>
-            <th style="width: 14%;">watermark 범위</th>
-            <th style="width: 10%;">upsert 기준</th>
+            <th style="width: 11%;">증분 기준 컬럼</th>
+            <th style="width: 12%;">watermark 범위</th>
+            <th style="width: 8%;">upsert 기준</th>
+            <th style="width: 9%;">누락 (NULL / 시작 전) · 재처리</th>
             <th style="width: 8%;">메시지</th>
           </tr>
         </thead>
@@ -269,7 +276,7 @@ def _write_delete_policy(report: IncrementalMigrationReport, output_path: Path) 
     output_path.write_text(f"{_delete_policy_message()}\n", encoding="utf-8")
 
 
-def _table_row(table) -> str:
+def _table_row(table: IncrementalTableResult) -> str:
     return f"""
           <tr>
             <td>{escape(table.table.schema)}</td>
@@ -280,17 +287,10 @@ def _table_row(table) -> str:
             <td>{escape(table.watermark_column or "-")}</td>
             <td>{escape(_watermark_range_label(table))}</td>
             <td>{escape(_upsert_keys_label(table))}</td>
+            <td>{table.null_watermark_gaps} / {table.before_start_gaps} · {table.watermark_rows_repaired}</td>
             <td>{escape(table.message or "-")}</td>
           </tr>
     """
-
-
-def _report_status(report: IncrementalMigrationReport) -> str:
-    if any(table.status == "failed" for table in report.tables):
-        return "failed"
-    if any(table.status == "skipped" for table in report.tables):
-        return "skipped"
-    return "completed"
 
 
 def _skipped_table_count(report: IncrementalMigrationReport) -> int:

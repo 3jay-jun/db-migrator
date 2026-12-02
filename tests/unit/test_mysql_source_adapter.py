@@ -43,6 +43,31 @@ class FakeConnection:
         return self.cursor_instance
 
 
+class FakeMetadataCursor:
+    def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
+        self._rows = rows
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        return None
+
+    def execute(self, _sql: str, _params: tuple) -> None:
+        return None
+
+    def fetchall(self) -> tuple[dict[str, object], ...]:
+        return self._rows
+
+
+class FakeMetadataConnection:
+    def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
+        self._rows = rows
+
+    def cursor(self) -> FakeMetadataCursor:
+        return FakeMetadataCursor(self._rows)
+
+
 def test_mysql_source_read_rows_uses_server_side_dict_cursor() -> None:
     cursor = FakeServerSideCursor(rows=[{"id": 1}, {"id": 2}, {"id": 3}])
     connection = FakeConnection(cursor)
@@ -65,3 +90,20 @@ def test_mysql_source_read_rows_uses_server_side_dict_cursor() -> None:
     assert [batch.row_count for batch in batches] == [2, 1]
     assert batches[-1].next_cursor is not None
     assert batches[-1].next_cursor.offset == 3
+
+
+def test_mysql_metadata_columns_normalize_mariadb_uppercase_field_names() -> None:
+    adapter = MySqlSourceAdapter(SourceConfig(database="legacy_db", schema="legacy_db"))
+    connection = FakeMetadataConnection(
+        (
+            {
+                "TABLE_NAME": "accounts",
+                "COLUMN_NAME": "id",
+                "DATA_TYPE": "bigint",
+            },
+        )
+    )
+
+    rows = adapter._fetch_columns(connection, "legacy_db")
+
+    assert rows == [{"table_name": "accounts", "column_name": "id", "data_type": "bigint"}]

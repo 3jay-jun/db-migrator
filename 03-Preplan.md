@@ -167,6 +167,8 @@ source_adapter.read_rows(...)
 target_adapter.generate_create_table(...)
 target_adapter.write_batch(...)
 # v1.1 incremental extension
+source_adapter.read_incremental_rows(..., partition=...)
+target_adapter.fetch_rows_by_keys(...)
 target_adapter.upsert_batch(...)
 target_adapter.validate_row_count(...)
 ```
@@ -597,7 +599,11 @@ CANCELLED
 - 특정 테이블만 재시도
 - checkpoint 무시 후 처음부터 재실행
 
-PK 또는 unique key가 있으면 keyset 기반 checkpoint를 우선 사용한다. PK가 없으면 offset 기반 checkpoint로 fallback하되 대용량 테이블에서는 risk report에 기록한다.
+읽을 수 있는 전체 PK 또는 NULL을 허용하지 않는 UNIQUE 키가 있으면 keyset 방식을 사용한다. 읽기 정렬과 재개 조건은 동일한 키 컬럼과 순서를 사용한다. 적합한 키가 없으면 offset 방식으로 진행한다.
+
+재개 위치는 마지막 대상 DB 커밋까지 전진한다. 실패하거나 취소된 트랜잭션의 미커밋 행은 롤백한다.
+
+체크포인트 재개가 활성화된 전량 이관은 SQLite에 커밋 예정 위치를 기록하고, 대상 데이터와 커밋 확인 토큰을 같은 대상 트랜잭션에서 커밋한다. 강제 종료 후 `resume`과 `retry-failed`는 확인 토큰을 조회해 커밋 여부를 판별한다. 대상 스키마에는 내부 테이블 `__db_migrator_commit_receipts`를 만들고 로컬 체크포인트·작업·테이블 조합별로 확인 기록을 갱신한다. 대상 계정은 이 테이블의 조회·삽입·갱신 권한이 필요하며, 테이블을 미리 만들지 않았다면 생성 권한도 필요하다. MariaDB/MySQL에서 이 기능을 사용하려면 대상 테이블과 내부 테이블이 InnoDB여야 한다.
 
 ## 13. FK 및 의존성 정책
 
@@ -712,6 +718,8 @@ truncate/reload:
 ### 15.6 사용자 중단
 
 - Ctrl+C 입력 시 현재 batch 처리 후 안전 종료한다.
+- GUI는 작업 완료 또는 안전한 취소와 워커 정리가 끝난 뒤 창을 닫는다.
+- GUI 취소는 테이블 단위 DDL과 배치 단위 DML의 안전한 지점에서 확인한다.
 - checkpoint를 저장한다.
 - 작업 상태는 `CANCELLED`로 기록한다.
 - 다음 실행에서 resume 옵션을 안내한다.
@@ -811,14 +819,17 @@ row count만으로 발견하기 어려운 타입 변환 손상을 감지하기 �
 - boolean은 `true/false` 문자열로 통일한다.
 - bytes/blob은 hex 또는 base64 중 하나로 통일한다.
 - JSON/JSONB는 key ordering, whitespace 제거, unicode escape 정책을 통일한 canonical JSON 문자열로 정규화한다.
-- NULL은 빈 문자열과 구분되는 전용 token으로 정규화한다.
+- NULL은 해시에서 JSON null로 표시해 문자열 값과 구분한다.
 
 주의:
 
 - 샘플 검증은 전체 무결성을 100% 보장하지 않는다.
 - 대용량 테이블의 빠른 손상 감지용 1차 검증이다.
-- 강한 검증이 필요하면 PK range checksum 또는 full checksum을 별도 옵션으로 제공한다.
 - 정규화 규칙 변경은 checksum 결과에 영향을 주므로 리포트에 사용된 normalization profile을 기록한다.
+
+### 16.3 PK 구간 체크섬
+
+`verification.pk_range_checksum: true`이면 체크섬 검증은 원본 PK 순서로 전체 행을 `migration.batch_size` 단위로 읽고 매핑된 키의 대상 행과 비교한다. 대상 전체 행 수로 대상에만 남은 행도 판단한다. PK가 없거나 대상에 매핑할 수 없으면 검증 실패를 반환한다.
 
 ## 17. 리포트 구성
 

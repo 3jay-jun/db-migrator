@@ -1,3 +1,6 @@
+import pytest
+
+from db_migrator.adapters.mysql import MySqlDdlGenerator
 from db_migrator.config.models import AppConfig, MigrationConfig, SourceOnlyColumnAction, TableRunConfig
 from db_migrator.schema.column_plan import build_column_plan
 from db_migrator.schema.common_types import CommonType, CommonTypeKind, TypePolicy
@@ -198,16 +201,34 @@ def test_column_plan_uses_configured_target_type_override() -> None:
 
     assert plan.read_columns == ("email",)
     assert plan.write_columns == ("email",)
+    assert plan.target_table.columns[0].source_type == "varchar(500)"
+    assert plan.target_table.columns[0].target_type_override == "varchar(500)"
+    assert plan.target_table.columns[0].common_type.length == 500
     assert plan.type_change_ddls == ("ALTER TABLE `public`.`users` MODIFY COLUMN `email` varchar(500) NOT NULL;",)
 
 
-def test_column_plan_rejects_unknown_target_type_override() -> None:
+def test_column_plan_keeps_explicit_unsigned_type_in_create() -> None:
+    config = AppConfig(tables={"public.limits": TableRunConfig.model_validate({
+        "columns": {"quantity": {"target_type": "INT UNSIGNED"}},
+    })})
+    source = _typed_table("public", "limits", {"quantity": ("bigint", CommonTypeKind.BIGINT, None)})
+    target = _typed_table("public", "limits", {"quantity": ("int(10) unsigned", CommonTypeKind.BIGINT, None)})
+
+    plan = build_column_plan(config=config, source_table=source, target_table=target)
+
+    assert plan.target_table.columns[0].common_type.kind is CommonTypeKind.BIGINT
+    assert "`quantity` int unsigned NOT NULL" in MySqlDdlGenerator().generate_create_table(plan.target_table).ddl
+    assert plan.type_change_ddls == ()
+
+
+@pytest.mark.parametrize("invalid_type", ["definitely_not_a_type", "enum('requires_manual_review')"])
+def test_column_plan_rejects_unsupported_target_type_override(invalid_type: str) -> None:
     config = AppConfig(
         tables={
             "public.users": TableRunConfig.model_validate(
                 {
                     "columns": {
-                        "email": {"target_type": "definitely_not_a_type"},
+                        "email": {"target_type": invalid_type},
                     },
                 }
             )

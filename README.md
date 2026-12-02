@@ -178,6 +178,8 @@ uv run db-migrator dry-run --config config.yml --output-dir reports/live-dry-run
 
 source metadata를 읽고 target DDL과 위험 리포트를 생성합니다. target DB에는 쓰지 않습니다. `summary.html`, `summary.json`, `tables.csv`에서 type 변환 warning, generated column, 예약어/대소문자 identifier warning을 확인하세요.
 
+`dry-run`, `migrate-incremental`, `validate`는 매 실행의 리포트를 `<출력 폴더>/<명령>/<실행 ID>/`에 저장합니다. CLI 출력 또는 GUI 로그에서 실제 저장 경로를 확인하세요. `migration.dry_run_report_path`에는 해당 검토 실행의 `summary.html` 경로를 지정합니다.
+
 3. target DDL 실행
 
 ```powershell
@@ -186,21 +188,22 @@ uv run db-migrator apply-ddl --config config.yml --output-file reports/live/ddl-
 
 target DB에 `CREATE TABLE`을 실행합니다. `migration.existing_table_policy: skip`이면 이미 존재하는 table은 DDL만 건너뛰고 데이터 이관 대상에는 포함합니다.
 
-4. index 또는 foreign key 적용
-
-```powershell
-uv run db-migrator apply-indexes --config config.yml --output-file reports/live/index-execution.json
-```
-
-외래키까지 적용하려면 `migration.apply_foreign_keys: true`를 명시합니다. 기본값은 `false`라서 table 생성과 FK 적용을 분리해 검토할 수 있습니다.
-
-5. 데이터 이관
+4. 데이터 이관
 
 ```powershell
 uv run db-migrator migrate-data --config config.yml --checkpoint-db checkpoints/live.sqlite
 ```
 
 PK/unique key가 있는 table은 keyset cursor를 사용해 마지막 성공 key를 SQLite checkpoint에 저장합니다. PK/unique key가 없으면 offset resume으로 fallback하며 dry-run/report에 high-risk warning이 표시됩니다.
+
+5. 이관 성공 후 인덱스와 외래 키 적용
+
+```powershell
+uv run db-migrator apply-indexes --config config.yml --output-file reports/live/index-execution.json
+uv run db-migrator apply-foreign-keys --config config.yml --output-file reports/live/foreign-key-execution.json
+```
+
+외래 키를 적용하려면 `migration.apply_foreign_keys: true`를 설정합니다. 데이터와 참조 키를 지원하는 인덱스가 준비된 뒤 외래 키를 적용합니다.
 
 6. 중단 또는 실패 후 재개
 
@@ -209,7 +212,7 @@ uv run db-migrator resume --config config.yml --checkpoint-db checkpoints/live.s
 uv run db-migrator retry-failed --config config.yml --checkpoint-db checkpoints/live.sqlite
 ```
 
-`resume`은 checkpoint 기준으로 이어서 실행합니다. `retry-failed`는 실패 table만 다시 실행합니다. target commit 성공 후 checkpoint 저장이 실패한 batch는 `checkpoint_failed_after_commit` 상태로 기록되며, 중복 쓰기 위험이 있으므로 검증 후 재실행 정책을 선택해야 합니다.
+`resume`은 체크포인트에서 이어서 실행합니다. `retry-failed`는 실패했거나 커밋 중단 기록이 남아 있는 테이블을 다시 실행합니다. `checkpoint_resume`을 켠 전량 이관의 강제 종료 복구 방식과 대상 권한은 [체크포인트 설계](03-Preplan.md#12-checkpoint-정책)를 참고하세요. 이미 구버전에서 강제 종료된 작업은 재실행에 앞서 대상 행과 체크포인트를 대조하세요.
 
 7. 이관 검증
 
@@ -228,10 +231,11 @@ source/target row count와 checksum sample을 비교하고 검증 리포트를 �
 | `dry-run` | source 읽기, target 쓰기 없음 | schema scan, DDL/위험 리포트 생성 |
 | `apply-ddl` | target DDL 실행 | target table 생성 |
 | `apply-indexes` | target DDL 실행 | index 적용 |
+| `apply-foreign-keys` | target DDL 실행 | 설정된 외래 키 적용 |
 | `migrate-data` | source 읽기, target 쓰기 | full data batch migration |
 | `resume` | source 읽기, target 쓰기 | checkpoint 기준 재개 |
-| `retry-failed` | source 읽기, target 쓰기 | 실패 table만 재시도 |
-| `validate` | source/target 읽기 | row count/checksum 검증 |
+| `retry-failed` | source 읽기, target 쓰기 | 실패 또는 커밋 중단 테이블 재시도 |
+| `validate` | source/target 읽기 | 건수, 샘플 체크섬, 대상 구조 검증 |
 | `migrate-incremental` | source 읽기, target upsert | watermark 기반 증분 이관 |
 | `self-test run` | Docker 컨테이너 실행, source/target 쓰기 | Docker 기반 end-to-end 이관 검증 |
 | `package-check` | DB 접속 없음 | PyInstaller 사용 가능 여부 확인 |
@@ -311,6 +315,8 @@ tables:
 ```powershell
 uv run db-migrator migrate-incremental --config config.yml --output-dir reports/live-incremental
 ```
+
+`migrate-incremental`은 NULL 또는 시작 경계 이전에 누락·변경된 행을 찾으면 해당 테이블의 쓰기를 보류하고 종료 코드 `2`와 리포트를 반환합니다. 누락을 반영하려면 같은 설정으로 `--repair-watermark-gaps`를 추가해 실행하세요. 과거 행 대조는 배치 단위로 수행하며, 구간 마감 시점의 정합성을 확인하려면 원본 쓰기를 정지한 상태에서 마지막 실행을 수행하세요.
 
 현재 DELETE sync는 자동 실행하지 않고 리포트에 수동 후속 작업으로 남깁니다.
 

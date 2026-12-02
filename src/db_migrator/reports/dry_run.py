@@ -10,6 +10,7 @@ from pathlib import Path
 from db_migrator.adapters.base import DdlGenerator, DdlResult
 from db_migrator.adapters.registry import DbmsAdapterRegistry, default_adapter_registry
 from db_migrator.config.models import AppConfig, Dbms
+from db_migrator.core.cancellation import CancellationToken, check_cancellation
 from db_migrator.core.indexes import IndexMigrationDecision, plan_index_migration
 from db_migrator.reports.labels import display_timestamp, option_label
 from db_migrator.reports.metadata import ReportEndpoint
@@ -66,6 +67,7 @@ class DryRunReport:
     object_checks: tuple[DryRunObjectCheck, ...] = field(default_factory=tuple)
     index_plan: tuple[IndexMigrationDecision, ...] = field(default_factory=tuple)
     metadata: DryRunMetadata = field(default_factory=lambda: _default_metadata())
+    blocking_reasons: tuple[str, ...] = ()
 
     @property
     def table_count(self) -> int:
@@ -73,7 +75,7 @@ class DryRunReport:
 
     @property
     def warning_count(self) -> int:
-        return sum(table.warning_count for table in self.tables)
+        return sum(table.warning_count for table in self.tables) + len(self.blocking_reasons)
 
 
 def build_dry_run_report(
@@ -88,6 +90,7 @@ def build_dry_run_report(
     app_config: AppConfig | None = None,
     column_plans: dict[str, ColumnPlan] | None = None,
     schema_origins: dict[str, SchemaOrigin] | None = None,
+    blocking_reasons: tuple[str, ...] = (),
 ) -> DryRunReport:
     adapter_registry = registry or default_adapter_registry()
     source_tables = source_snapshot.tables if source_snapshot is not None else snapshot.tables
@@ -117,13 +120,19 @@ def build_dry_run_report(
         object_checks=_build_object_checks(object_source, index_plan=index_plan),
         index_plan=index_plan,
         metadata=metadata or _default_metadata(),
+        blocking_reasons=blocking_reasons,
     )
 
 
-def write_dry_run_report(report: DryRunReport, output_dir: Path) -> None:
+def write_dry_run_report(
+    report: DryRunReport, output_dir: Path, *, cancellation: CancellationToken | None = None,
+) -> None:
+    check_cancellation(cancellation)
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_json(report, output_dir / "summary.json")
+    check_cancellation(cancellation)
     _write_csv(report, output_dir / "tables.csv")
+    check_cancellation(cancellation)
     _write_html(report, output_dir / "summary.html")
 
 
@@ -280,6 +289,12 @@ def _write_csv(report: DryRunReport, output_path: Path) -> None:
 
 def _write_html(report: DryRunReport, output_path: Path) -> None:
     warning_rows = "\n".join(_warning_row(table) for table in report.tables if table.warnings)
+    if report.blocking_reasons:
+        blocking_rows = "\n".join(
+            f'<tr><td colspan="5"><strong>실행 차단</strong> {escape(reason)}</td></tr>'
+            for reason in report.blocking_reasons
+        )
+        warning_rows = f"{blocking_rows}\n{warning_rows}"
     if not warning_rows:
         warning_rows = """
           <tr>

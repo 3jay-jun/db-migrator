@@ -35,6 +35,14 @@ class SchemaObjectKind(StrEnum):
     TRIGGER = "trigger"
 
 
+class ReferentialAction(StrEnum):
+    NO_ACTION = "NO ACTION"
+    RESTRICT = "RESTRICT"
+    CASCADE = "CASCADE"
+    SET_NULL = "SET NULL"
+    SET_DEFAULT = "SET DEFAULT"
+
+
 @dataclass(frozen=True)
 class SchemaObjectSummary:
     kind: SchemaObjectKind
@@ -49,6 +57,8 @@ class ForeignKeySchema:
     columns: tuple[str, ...]
     referenced_table: TableRef
     referenced_columns: tuple[str, ...]
+    on_delete: ReferentialAction = ReferentialAction.NO_ACTION
+    on_update: ReferentialAction = ReferentialAction.NO_ACTION
 
 
 @dataclass(frozen=True)
@@ -63,6 +73,7 @@ class ColumnSchema:
     ordinal_position: int
     auto_increment: bool = False
     warnings: tuple[SchemaWarning, ...] = field(default_factory=tuple)
+    target_type_override: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +103,12 @@ class CursorStrategy(StrEnum):
 class SamplePosition(StrEnum):
     FIRST = "first"
     LAST = "last"
+
+
+class WatermarkPartition(StrEnum):
+    WINDOW = "window"
+    NULL = "null"
+    BEFORE_START = "before_start"
 
 
 @dataclass(frozen=True)
@@ -133,6 +150,10 @@ class RowBatch:
     @property
     def row_count(self) -> int:
         return len(self.rows)
+
+    @property
+    def completed_cursor(self) -> ReadCursor:
+        return self.next_cursor or ReadCursor.offset_cursor(self.start_offset + self.row_count)
 
     @property
     def failure_cursor(self) -> ReadCursor:

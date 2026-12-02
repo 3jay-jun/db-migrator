@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -14,6 +15,7 @@ from db_migrator.reports.metadata import ReportEndpoint
 from db_migrator.schema.common_types import CommonTypeKind
 from db_migrator.schema.models import RowData, SamplePosition, SchemaSnapshot, TableRef, TableSchema
 from db_migrator.schema.object_checks import SchemaObjectComparison, compare_schema_objects
+from db_migrator.schema.value_conversion import decode_bit_boolean
 
 
 class ValidationStatus:
@@ -21,6 +23,11 @@ class ValidationStatus:
     MISMATCHED = "mismatched"
     SKIPPED = "skipped"
     FAILED = "failed"
+
+
+class ChecksumMethod:
+    SAMPLE = "sample"
+    PK_RANGE = "pk_range"
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,23 @@ class ValidationMetadata:
 
 
 @dataclass(frozen=True)
+class PrimaryKeyRangeBatch:
+    table: TableSchema
+    source_rows: tuple[RowData, ...]
+    target_rows: tuple[RowData, ...]
+
+
+@dataclass(frozen=True)
+class PrimaryKeyRangeCoverage:
+    checked_ranges: int
+    mismatched_ranges: int
+    source_rows: int
+    target_rows_covered: int
+    target_rows_total: int
+    first_mismatched_range: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
 class ChecksumValidationResult:
     table: TableRef
     status: str
@@ -85,6 +109,8 @@ class ChecksumValidationResult:
     differences: tuple[SampleValueDifference, ...] = ()
     matched_samples: tuple[MatchedSampleRow, ...] = ()
     message: str | None = None
+    method: str = ChecksumMethod.SAMPLE
+    pk_range: PrimaryKeyRangeCoverage | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +195,9 @@ class ValidationReader(Protocol):
     ) -> tuple[RowData, ...]:
         """Return deterministic sample rows for checksum verification."""
 
+    def read_pk_ranges(self, table_schema: TableSchema, batch_size: int) -> Iterator[PrimaryKeyRangeBatch]:
+        """Stream source PK batches and target rows for those same keys."""
+
 
 def validate_tables(
     *,
@@ -182,6 +211,7 @@ def validate_tables(
     target_snapshot: SchemaSnapshot | None = None,
     execution_artifacts: tuple[ExecutionArtifact, ...] = (),
     data_sync_artifacts: tuple[DataSyncArtifact, ...] = (),
+    range_batch_size: int = 1_000,
 ) -> ValidationReport:
     profile = NormalizationProfile(
         datetime_precision=verification.checksum_datetime_precision,
@@ -191,7 +221,7 @@ def validate_tables(
     return ValidationReport(
         job_id=job_id,
         metadata=metadata or _default_metadata(verification),
-        tables=tuple(_validate_one_table(table, reader, verification, profile, target_table_resolver) for table in tables),
+        tables=tuple(_validate_one_table(table, reader, verification, profile, target_table_resolver, range_batch_size) for table in tables),
         schema_objects=compare_schema_objects(source_snapshot, target_snapshot)
         if source_snapshot is not None and target_snapshot is not None
         else (),
@@ -215,10 +245,16 @@ def _validate_one_table(
     verification: VerificationConfig,
     profile: NormalizationProfile,
     target_table_resolver: Callable[[TableRef], TableRef] | None,
+    range_batch_size: int,
 ) -> TableValidationResult:
     table_profile = _profile_for_table(table, profile)
     row_count = _validate_row_count(table, reader) if verification.row_count else _skipped_row_count(table)
-    checksum = _validate_checksum(table, reader, verification.checksum_sample_size, table_profile) if verification.checksum_sample else _skipped_checksum(table, table_profile)
+    if verification.pk_range_checksum:
+        checksum = _validate_pk_range_checksum(table, reader, range_batch_size, table_profile, row_count.target_rows)
+    elif verification.checksum_sample:
+        checksum = _validate_checksum(table, reader, verification.checksum_sample_size, table_profile)
+    else:
+        checksum = _skipped_checksum(table, table_profile)
     target_table = target_table_resolver(table.ref) if target_table_resolver is not None else None
     return TableValidationResult(table=table.ref, row_count=row_count, checksum=checksum, target_table=target_table)
 
@@ -275,6 +311,59 @@ def _validate_checksum(
     )
 
 
+def _validate_pk_range_checksum(
+    table: TableSchema, reader: ValidationReader, batch_size: int, profile: NormalizationProfile, target_rows: int | None,
+) -> ChecksumValidationResult:
+    source_hash, target_hash = hashlib.sha256(), hashlib.sha256()
+    checked_ranges = mismatched_ranges = source_rows = target_rows_covered = 0
+    first_mismatched_range = None
+    differences: list[SampleValueDifference] = []
+    try:
+        if not _has_primary_key(table):
+            raise ValueError("PK range checksum requires a source primary key.")
+        if target_rows is None:
+            target_rows = reader.count_rows("target", table.ref)
+        for batch in reader.read_pk_ranges(table, batch_size):
+            profile = _profile_for_table(batch.table, profile)
+            source_digest = checksum_rows(batch.source_rows, profile, unordered=True)
+            target_digest = checksum_rows(batch.target_rows, profile, unordered=True)
+            source_hash.update(bytes.fromhex(source_digest))
+            target_hash.update(bytes.fromhex(target_digest))
+            checked_ranges += 1
+            source_rows += len(batch.source_rows)
+            target_rows_covered += len(batch.target_rows)
+            if source_digest == target_digest:
+                continue
+            mismatched_ranges += 1
+            if first_mismatched_range is None:
+                first_mismatched_range = (
+                    _row_identity(batch.table, batch.source_rows[0], None, profile),
+                    _row_identity(batch.table, batch.source_rows[-1], None, profile),
+                )
+            if len(differences) < 20:
+                differences.extend(_sample_value_differences(
+                    batch.table, batch.source_rows, batch.target_rows, profile, limit=20 - len(differences),
+                ))
+    except Exception as exc:
+        return ChecksumValidationResult(
+            table=table.ref, status=ValidationStatus.FAILED, source_checksum=None, target_checksum=None,
+            sample_size=0, normalization_profile=profile, message=str(exc), method=ChecksumMethod.PK_RANGE,
+        )
+
+    coverage = PrimaryKeyRangeCoverage(
+        checked_ranges, mismatched_ranges, source_rows, target_rows_covered, target_rows, first_mismatched_range,
+    )
+    target_count_differs = target_rows != target_rows_covered
+    status = ValidationStatus.MISMATCHED if mismatched_ranges or target_count_differs else ValidationStatus.MATCHED
+    return ChecksumValidationResult(
+        table=table.ref, status=status, source_checksum=source_hash.hexdigest(), target_checksum=target_hash.hexdigest(),
+        sample_size=0, normalization_profile=profile, differences=tuple(differences), method=ChecksumMethod.PK_RANGE,
+        pk_range=coverage,
+        message=(f"Target row total ({target_rows}) differs from rows found by source keys ({target_rows_covered})."
+                 if target_count_differs else None),
+    )
+
+
 def _combined_sample_rows(
     reader: ValidationReader,
     side: str,
@@ -309,8 +398,10 @@ def _profile_for_dedupe(table: TableSchema) -> NormalizationProfile:
     return _profile_for_table(table, NormalizationProfile(datetime_precision="microseconds", float_precision=12))
 
 
-def checksum_rows(rows: tuple[RowData, ...], profile: NormalizationProfile) -> str:
+def checksum_rows(rows: tuple[RowData, ...], profile: NormalizationProfile, *, unordered: bool = False) -> str:
     normalized_rows = [_normalize_row(row, profile) for row in rows]
+    if unordered:
+        normalized_rows.sort()
     payload = "\n".join(normalized_rows).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -322,7 +413,7 @@ def _rows_for_checksum(table: TableSchema, rows: tuple[RowData, ...], profile: N
 
 
 def _normalize_row(row: RowData, profile: NormalizationProfile) -> str:
-    normalized = {key: _normalize_cell_value(key, value, profile) for key, value in sorted(row.items())}
+    normalized = {key: None if value is None else normalize_column_value(key, value, profile) for key, value in sorted(row.items())}
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -330,7 +421,7 @@ def normalize_value(value: Any, profile: NormalizationProfile) -> str:
     return _normalize_scalar_value(value, profile)
 
 
-def _normalize_cell_value(column: str, value: Any, profile: NormalizationProfile) -> str:
+def normalize_column_value(column: str, value: Any, profile: NormalizationProfile) -> str:
     if column in profile.boolean_columns:
         return _normalize_boolean_value(value, profile)
     return _normalize_scalar_value(value, profile)
@@ -364,6 +455,11 @@ def _normalize_boolean_value(value: Any, profile: NormalizationProfile) -> str:
         return profile.null_token
     if isinstance(value, bool):
         return "true" if value else "false"
+    bit_value = decode_bit_boolean(value)
+    if bit_value is not None:
+        return "true" if bit_value else "false"
+    if isinstance(value, memoryview):
+        value = value.tobytes()
     if isinstance(value, int) and value in {0, 1}:
         return "true" if value == 1 else "false"
     if isinstance(value, str):
@@ -475,7 +571,7 @@ def _matched_sample_row(
 
 def _normalized_row_values(row: RowData, profile: NormalizationProfile) -> dict[str, str]:
     return {
-        column: _normalize_cell_value(column, value, profile)
+        column: normalize_column_value(column, value, profile)
         for column, value in sorted(row.items())
     }
 
@@ -544,7 +640,7 @@ def _row_differences(
             break
         source_value = _normalize_optional_cell(source_row, column, profile)
         target_value = _normalize_optional_cell(target_row, column, profile)
-        if source_value == target_value:
+        if source_value == target_value and ((source_row.get(column) is None) == (target_row.get(column) is None)):
             continue
         differences.append(
             SampleValueDifference(
@@ -590,7 +686,7 @@ def _has_primary_key(table: TableSchema) -> bool:
 def _normalize_optional_cell(row: RowData, column: str, profile: NormalizationProfile) -> str:
     if column not in row:
         return "<MISSING>"
-    return _normalize_cell_value(column, row[column], profile)
+    return normalize_column_value(column, row[column], profile)
 
 
 def _row_presence(row: RowData | None) -> str:

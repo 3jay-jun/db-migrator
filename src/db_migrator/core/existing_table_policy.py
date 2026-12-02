@@ -17,12 +17,23 @@ class ExistingTableDdlItem:
     action: str
     message: str
     destructive: bool = False
+    column_plan: ColumnPlan | None = None
 
 
 @dataclass(frozen=True)
 class ExistingTableExecutionPlan:
     ddl_items: tuple[ExistingTableDdlItem, ...]
     dml_pairs: tuple[ResolvedTablePair, ...]
+    scope_blocking_reasons: tuple[str, ...] = ()
+
+    @property
+    def blocking_reasons(self) -> tuple[str, ...]:
+        return self.scope_blocking_reasons + tuple(
+            f"{item.target_table.ref.schema}.{item.target_table.ref.name}.{issue.column.name}: {issue.message}"
+            for item in self.ddl_items
+            if item.column_plan is not None and item.column_plan.blocks_execution
+            for issue in item.column_plan.unresolved_target_columns
+        )
 
     @property
     def ddl_snapshot(self) -> SchemaSnapshot:
@@ -55,15 +66,34 @@ def build_existing_table_execution_plan(
     dml_pairs: list[ResolvedTablePair] = []
 
     for pair in schema_plan.pairs:
-        item = _ddl_item_for_pair(pair, policy)
+        execution_pair = _execution_pair_for_policy(pair, policy)
+        item = _ddl_item_for_pair(execution_pair, policy)
         ddl_items.append(item)
-        if _includes_dml(pair, policy):
-            dml_pairs.append(pair)
+        if _includes_dml(execution_pair, policy):
+            dml_pairs.append(execution_pair)
 
-    if policy is ExistingTablePolicy.SYNC and include_target_only_sync:
+    if policy is ExistingTablePolicy.SYNC and include_target_only_sync and schema_plan.target_only_tables:
+        if not schema_plan.pairs:
+            return ExistingTableExecutionPlan(
+                ddl_items=(),
+                dml_pairs=(),
+                scope_blocking_reasons=("Sync DROP blocked because the source scope contains no tables. Verify the source database and schema.",),
+            )
         ddl_items.extend(_target_only_sync_items(schema_plan))
 
     return ExistingTableExecutionPlan(ddl_items=tuple(ddl_items), dml_pairs=tuple(dml_pairs))
+
+
+def _execution_pair_for_policy(pair: ResolvedTablePair, policy: ExistingTablePolicy) -> ResolvedTablePair:
+    if policy is not ExistingTablePolicy.OVERWRITE or not pair.target_exists or pair.create_column_plan is None:
+        return pair
+    return ResolvedTablePair(
+        source_table=pair.source_table,
+        target_table=pair.create_column_plan.target_table,
+        schema_origin=pair.schema_origin,
+        column_plan=pair.create_column_plan,
+        create_column_plan=pair.create_column_plan,
+    )
 
 
 def build_legacy_existing_table_execution_plan(
@@ -98,6 +128,7 @@ def _ddl_item_for_pair(pair: ResolvedTablePair, policy: ExistingTablePolicy) -> 
             target_exists=False,
             action="create",
             message="Target table does not exist; CREATE will run.",
+            column_plan=pair.column_plan,
         )
 
     if policy is ExistingTablePolicy.APPEND:
@@ -137,6 +168,7 @@ def _ddl_item_for_pair(pair: ResolvedTablePair, policy: ExistingTablePolicy) -> 
             action="overwrite",
             message="Target table already exists; DROP and CREATE will run.",
             destructive=True,
+            column_plan=pair.column_plan,
         )
 
     return ExistingTableDdlItem(

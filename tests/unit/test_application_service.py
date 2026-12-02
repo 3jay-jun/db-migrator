@@ -1,17 +1,27 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+from typing import NoReturn
 
+import pytest
+from typer.testing import CliRunner
+
+import db_migrator.cli.main as cli
 from db_migrator.application.events import event_to_view
-from db_migrator.application.safety import evaluate_dry_run_gate
+from db_migrator.application.safety import DryRunApproval, DryRunScope, evaluate_dry_run_gate
 from db_migrator.application.service import MigrationApplicationService
 from db_migrator.config.loader import load_config
-from db_migrator.config.models import Dbms
+from db_migrator.config.models import Dbms, ExistingTablePolicy, TableRunConfig, TargetEnvironment, WatermarkConfig
+from db_migrator.core.cancellation import CancellationToken
+from db_migrator.core.checkpoint import CheckpointStore
 from db_migrator.core.events import EventLevel, EventType, MigrationEvent, ProgressSnapshot, QueueEventPublisher
+from db_migrator.reports import dry_run
 from db_migrator.schema.common_types import CommonType, CommonTypeKind, TypePolicy
-from db_migrator.schema.models import ColumnSchema, ForeignKeySchema, IndexSchema, PrimaryKey, ReadCursor, RowBatch, SchemaSnapshot, TableRef, TableSchema, WriteResult
+from db_migrator.schema.models import ColumnSchema, ForeignKeySchema, IndexSchema, PrimaryKey, ReadCursor, RowBatch, SchemaSnapshot, TableRef, TableSchema, WatermarkPartition, WriteResult
 
 
 def test_service_dry_run_writes_report_with_shared_orchestration(tmp_path: Path) -> None:
@@ -23,8 +33,75 @@ def test_service_dry_run_writes_report_with_shared_orchestration(tmp_path: Path)
     assert result.success is True
     assert result.table_count == 2
     assert result.warning_count == 0
-    assert result.report_html == tmp_path / "reports" / "summary.html"
-    assert (tmp_path / "reports" / "summary.json").exists()
+    assert result.output_dir is not None and result.output_dir.parent == tmp_path / "reports" / "dry-run"
+    assert result.report_html == result.output_dir / "summary.html"
+    assert (result.output_dir / "summary.json").exists()
+
+
+def test_report_runs_preserve_all_prior_files_and_dry_run_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = FakeRegistry()
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=tuple(
+        replace(table, ref=TableRef("target_db", table.ref.name))
+        for table in registry.source.snapshot.tables
+    ))
+
+    def read_incremental(
+        table: TableRef, columns: tuple[str, ...], _watermark: WatermarkConfig, batch_size: int,
+        *, partition: WatermarkPartition = WatermarkPartition.WINDOW,
+    ) -> Iterator[RowBatch]:
+        assert partition is WatermarkPartition.WINDOW
+        return registry.source.read_rows(table, columns, ReadCursor.offset_cursor(), batch_size, ())
+
+    monkeypatch.setattr(registry.source, "read_incremental_rows", read_incremental, raising=False)
+    service = MigrationApplicationService(registry)
+    config = load_config(_write_config(tmp_path, "incremental:\n  enabled: true\n  watermarks:\n    users:\n      column: id"))
+    output_dir = tmp_path / "reports"
+    selected_tables = {"public.users"}
+    scope = DryRunScope.capture(config, selected_tables, None)
+    original_files: dict[Path, bytes] = {}
+    approval: DryRunApproval | None = None
+
+    for run in (service.run_dry_run, service.run_incremental, service.run_validate) * 2:
+        result = run(config=config, output_dir=output_dir, selected_tables=selected_tables)
+        assert result.success, result.message
+        assert result.report_html is not None and result.output_dir == result.report_html.parent
+        assert {"summary.html", "summary.json", "tables.csv"} <= {file.name for file in result.output_dir.iterdir()}
+        for report_path, content in original_files.items():
+            assert report_path.read_bytes() == content, f"{result.command} overwrote {report_path.name}"
+        files = {path: path.read_bytes() for path in result.output_dir.iterdir() if path.is_file()}
+        assert not files.keys() & original_files.keys(), f"{result.command} reused a previous report directory"
+        original_files.update(files)
+        if approval is None:
+            approval = DryRunApproval.capture(scope, result.report_html)
+        assert approval.report_for(scope) == approval.report_path
+
+
+@pytest.mark.parametrize("writer_name", ["_write_json", "_write_html"])
+def test_dry_run_cancelled_while_writing_discards_only_its_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer_name: str,
+) -> None:
+    service = MigrationApplicationService(FakeRegistry())
+    config = _write_config(tmp_path)
+    reports = tmp_path / "reports"
+    prior = service.run_dry_run(config=config, output_dir=reports)
+    assert prior.success and prior.output_dir is not None
+    previous_files = {path: path.read_bytes() for path in prior.output_dir.iterdir()}
+    token = CancellationToken()
+    writer = getattr(dry_run, writer_name)
+
+    def write_and_cancel(report: dry_run.DryRunReport, path: Path) -> None:
+        writer(report, path)
+        token.request()
+
+    monkeypatch.setattr(dry_run, writer_name, write_and_cancel)
+
+    with pytest.raises(KeyboardInterrupt, match="Operation cancelled by user"):
+        service.run_dry_run(config=config, output_dir=reports, cancellation=token)
+
+    assert tuple((reports / "dry-run").iterdir()) == (prior.output_dir,)
+    assert {path: path.read_bytes() for path in prior.output_dir.iterdir()} == previous_files
 
 
 def test_service_scans_tables_for_gui_selection(tmp_path: Path) -> None:
@@ -59,7 +136,8 @@ def test_service_dry_run_filters_selected_tables(tmp_path: Path) -> None:
 
     assert result.success is True
     assert result.table_count == 1
-    summary = (tmp_path / "reports" / "summary.json").read_text(encoding="utf-8")
+    assert result.output_dir is not None
+    summary = (result.output_dir / "summary.json").read_text(encoding="utf-8")
     assert "orders" in summary
     assert "users" not in summary
 
@@ -133,7 +211,9 @@ def test_service_validate_resolves_target_schema_scan_tunnel(tmp_path: Path) -> 
 
     result = service.run_validate(config=config_path, output_dir=tmp_path / "reports")
 
-    assert result.success is True
+    assert result.status == "mismatched"
+    assert result.success is False
+    assert result.report_html.is_file()
     assert [config.port for config in registry.source_configs] == [15000, 15001]
     assert registry.source_configs[-1].database == "target_db"
 
@@ -164,6 +244,21 @@ safety:
     assert result.success is True
     assert result.output_file == tmp_path / "ddl-execution.json"
     assert result.table_count == 2
+
+
+def test_service_apply_ddl_forwards_live_progress_events(tmp_path: Path) -> None:
+    service = MigrationApplicationService(FakeRegistry())
+    config_path = _write_config(tmp_path)
+    events: Queue = Queue()
+
+    result = service.run_apply_ddl(
+        config=config_path,
+        output_file=tmp_path / "ddl-execution.json",
+        event_publisher=QueueEventPublisher(events),
+    )
+
+    assert result.success is True
+    assert events.get_nowait().type is EventType.DDL_STARTED
 
 
 def test_service_append_policy_apply_ddl_creates_only_missing_target_tables(tmp_path: Path) -> None:
@@ -276,6 +371,88 @@ migration:
     assert registry.target.executed_ddls == []
 
 
+def test_service_empty_sync_source_blocks_target_table_drops_and_reports_reason(tmp_path: Path) -> None:
+    registry = FakeRegistry()
+    registry.source.snapshot = SchemaSnapshot(tables=())
+    service = MigrationApplicationService(registry)
+    config = _write_config(tmp_path, "migration:\n  existing_table_policy: sync")
+    dry_run = service.run_dry_run(config=config, output_dir=tmp_path / "dry-run")
+    ddl_report = tmp_path / "ddl.json"
+
+    result = service.run_apply_ddl(config=config, output_file=ddl_report)
+
+    assert result.success is False
+    assert registry.target.dropped_tables == registry.target.executed_ddls == []
+    reasons = json.loads(ddl_report.read_text(encoding="utf-8"))["blocking_reasons"]
+    assert reasons == list(dry_run.details["blocking_reasons"])
+    assert "source scope contains no tables" in reasons[0]
+    assert "실행 차단" in dry_run.report_html.read_text(encoding="utf-8")
+
+
+def test_service_invalid_overwrite_blocks_all_tables_before_any_drop(tmp_path: Path) -> None:
+    registry = FakeRegistry()
+    registry.target_schema_source.snapshot = SchemaSnapshot(
+        tables=(_table_with_columns("target_db", "users", ("id",)), _table_with_columns("target_db", "orders", ("id",)))
+    )
+    service = MigrationApplicationService(registry)
+    config = _write_config(
+        tmp_path,
+        """
+migration:
+  existing_table_policy: overwrite
+tables:
+  public.orders:
+    columns:
+      id:
+        target_type: nonsense
+""",
+    )
+    dry_run = service.run_dry_run(config=config, output_dir=tmp_path / "dry-run")
+    ddl_report = tmp_path / "ddl.json"
+
+    result = service.run_apply_ddl(config=config, output_file=ddl_report)
+
+    assert result.success is False
+    assert "target_db.orders.id" in result.message
+    assert "nonsense" in result.message
+    assert registry.target.dropped_tables == registry.target.executed_ddls == []
+    assert json.loads(ddl_report.read_text(encoding="utf-8"))["blocking_reasons"] == list(dry_run.details["blocking_reasons"])
+
+
+@pytest.mark.parametrize("method", ["run_migrate_data", "run_resume", "run_retry_failed"])
+@pytest.mark.parametrize("allowed", [False, True])
+def test_service_production_sync_guard_controls_all_dml_entrypoints(tmp_path: Path, method: str, allowed: bool) -> None:
+    registry = FakeRegistry()
+    service = MigrationApplicationService(registry)
+    config = _write_config(tmp_path, "migration:\n  existing_table_policy: sync")
+    configured = load_config(config)
+    configured.target.environment = TargetEnvironment.PRODUCTION
+    configured.safety.allow_destructive_on_production = allowed
+    config.write_text(configured.model_dump_json(by_alias=True), encoding="utf-8")
+    checkpoint_db = tmp_path / "checkpoint.sqlite"
+    table = registry.source.snapshot.tables[0].ref
+    batch = RowBatch(
+        table=table, rows=({"id": 1},), batch_number=1, start_offset=0, next_cursor=ReadCursor.offset_cursor(1),
+    )
+    CheckpointStore(checkpoint_db).save_batch_failure(configured.job.name, batch, "forced failure")
+    review = service.run_dry_run(config=config, output_dir=tmp_path / "dry-run")
+    run = getattr(service, method)
+
+    blocked = run(config=config, checkpoint_db=checkpoint_db, event_publisher=QueueEventPublisher(Queue()))
+
+    assert blocked.success is False
+    assert "dry_run_required" in blocked.details["blocking_reasons"]
+    assert ("production_destructive_blocked" in blocked.details["blocking_reasons"]) is not allowed
+    assert registry.source.read_tables == registry.target.sync_keys == []
+    if allowed:
+        result = run(
+            config=config, checkpoint_db=checkpoint_db, event_publisher=QueueEventPublisher(Queue()),
+            dry_run_report_path=review.report_html,
+        )
+        assert result.success is True
+        assert any(keys[0] == "delete" for _, keys in registry.target.sync_keys)
+
+
 def test_service_sync_policy_blocks_target_only_drop_referenced_by_kept_table(tmp_path: Path) -> None:
     registry = FakeRegistry()
     users = _table_with_columns("target_db", "users", ("id", "legacy_id"))
@@ -318,6 +495,9 @@ migration:
 
 def test_service_apply_indexes_executes_post_data_auto_candidates(tmp_path: Path) -> None:
     registry = FakeRegistry()
+    source_user = registry.source.snapshot.tables[0]
+    target_user = replace(source_user, ref=TableRef("target_db", "users"), indexes=())
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=(target_user,))
     service = MigrationApplicationService(registry)
     config_path = _write_config(tmp_path)
 
@@ -328,6 +508,10 @@ def test_service_apply_indexes_executes_post_data_auto_candidates(tmp_path: Path
     assert "`target_db`.`users`" in registry.target.executed_ddls[-1]
     assert "`idx_users_email`" in registry.target.executed_ddls[-1]
     assert (tmp_path / "indexes.json").exists()
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=(replace(target_user, indexes=source_user.indexes),))
+    repeat = service.run_apply_indexes(config=config_path, output_file=tmp_path / "indexes-repeat.json")
+    assert repeat.success and repeat.details["indexes"] == ()
+    assert len(registry.target.executed_ddls) == 1
 
 
 def test_service_apply_foreign_keys_executes_mapped_target_constraints(tmp_path: Path) -> None:
@@ -351,7 +535,11 @@ def test_service_apply_foreign_keys_executes_mapped_target_constraints(tmp_path:
         )
     )
     service = MigrationApplicationService(registry)
-    config_path = _write_config(tmp_path)
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=tuple(
+        replace(table, ref=TableRef("target_db", table.ref.name), foreign_keys=())
+        for table in registry.source.snapshot.tables
+    ))
+    config_path = _write_config(tmp_path, "migration:\n  apply_foreign_keys: true")
 
     result = service.run_apply_foreign_keys(config=config_path, output_file=tmp_path / "foreign-keys.json")
 
@@ -682,6 +870,104 @@ tables:
     assert registry.target.written_tables == [TableRef(schema="target_db", name="app_users")]
 
 
+def test_full_and_incremental_use_same_schema_column_and_key_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = FakeRegistry()
+    registry.source.snapshot = SchemaSnapshot(tables=(_table_with_columns("public", "users", ("id", "email")),))
+    mapped = _table_with_columns("archive", "customers", ("user_id", "caption", "marker"), primary_key=("user_id",))
+    shadow = replace(mapped, ref=TableRef("target_db", "customers"))
+    snapshots = {
+        "target_db": SchemaSnapshot(tables=(shadow,)),
+        "archive": SchemaSnapshot(tables=(mapped,)),
+    }
+    scanned: list[str] = []
+    writes: list[tuple[TableSchema, tuple[str, ...], tuple[dict, ...]]] = []
+
+    def scan_target(schema: str) -> SchemaSnapshot:
+        scanned.append(schema)
+        return snapshots[schema]
+
+    def read_incremental(
+        table: TableRef, columns: tuple[str, ...], watermark: WatermarkConfig, batch_size: int,
+        *, partition: WatermarkPartition = WatermarkPartition.WINDOW,
+    ) -> Iterator[RowBatch]:
+        assert watermark.column == "id"
+        assert partition is WatermarkPartition.WINDOW
+        return registry.source.read_rows(table, columns, ReadCursor.offset_cursor(), batch_size, ())
+
+    def upsert(table: TableSchema, rows: tuple[dict, ...], keys: tuple[str, ...]) -> WriteResult:
+        writes.append((table, keys, rows))
+        return WriteResult(True, len(rows), "upserted")
+
+    monkeypatch.setattr(registry.target_schema_source, "scan_schema", scan_target)
+    monkeypatch.setattr(registry.source, "read_incremental_rows", read_incremental, raising=False)
+    monkeypatch.setattr(registry.target, "upsert_batch", upsert)
+    service = MigrationApplicationService(registry)
+    config = _write_config(
+        tmp_path,
+        """
+incremental:
+  enabled: true
+tables:
+  public.users:
+    target_schema: archive
+    target_table: customers
+    columns:
+      user_id: {source: id}
+      caption: {source: email}
+      marker: {skip: true}
+    incremental:
+      watermark_column: id
+""",
+    )
+    full = service.run_migrate_data(
+        config=config, checkpoint_db=tmp_path / "checkpoint.sqlite", event_publisher=QueueEventPublisher(Queue()),
+    )
+    report_dir = tmp_path / "incremental"
+    incremental = service.run_incremental(config=config, output_dir=report_dir)
+
+    assert full.success and incremental.success
+    assert scanned == ["target_db", "archive", "target_db", "archive"]
+    assert registry.source.read_columns == [("id", "email"), ("id", "email")]
+    target_table, target_keys, rows = writes[0]
+    assert registry.target.written_tables == [target_table.ref] == [mapped.ref]
+    assert registry.target.written_rows == [rows] == [({"user_id": 1, "caption": 1},)]
+    assert tuple(column.name for column in target_table.columns) == ("user_id", "caption")
+    assert target_keys == ("user_id",)
+    assert incremental.output_dir is not None
+    summary = json.loads((incremental.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["tables"][0]["target_table"] == {"schema": "archive", "name": "customers"}
+    assert summary["tables"][0]["upsert_keys"] == ["user_id"]
+
+
+def test_sync_ddl_limits_extra_schema_scan_to_explicitly_mapped_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = FakeRegistry()
+    registry.source.snapshot = SchemaSnapshot(tables=(_table_with_columns("public", "users", ("id",)),))
+    mapped = _table_with_columns("archive", "customers", ("id",))
+    unrelated = _table_with_columns("archive", "unrelated", ("id",))
+    snapshots = {"target_db": SchemaSnapshot(tables=()), "archive": SchemaSnapshot(tables=(mapped, unrelated))}
+    monkeypatch.setattr(registry.target_schema_source, "scan_schema", snapshots.__getitem__)
+    service = MigrationApplicationService(registry)
+    config = _write_config(
+        tmp_path,
+        """
+migration:
+  existing_table_policy: sync
+tables:
+  public.users: {target_schema: archive, target_table: customers}
+""",
+    )
+
+    result = service.run_apply_ddl(config=config, output_file=tmp_path / "ddl.json")
+
+    assert result.success is True
+    assert registry.target.dropped_tables == []
+    assert registry.target.executed_ddls == []
+
+
 def test_service_dry_run_reports_source_only_columns_for_existing_target_table(tmp_path: Path) -> None:
     registry = FakeRegistry()
     registry.source.snapshot = SchemaSnapshot(tables=(_table_with_columns("public", "users", ("id", "email", "legacy_code")),))
@@ -700,8 +986,9 @@ tables:
 
     result = service.run_dry_run(config=config_path, output_dir=tmp_path / "reports", selected_tables={"public.users"})
 
-    summary = (tmp_path / "reports" / "summary.json").read_text(encoding="utf-8")
     assert result.success is True
+    assert result.output_dir is not None
+    summary = (result.output_dir / "summary.json").read_text(encoding="utf-8")
     assert '"schema_origin": "target_existing"' in summary
     assert "legacy_code" in summary
     assert "ALTER TABLE `target_db`.`app_users` ADD COLUMN `legacy_code` longtext NOT NULL;" in summary
@@ -860,6 +1147,8 @@ tables:
 
 def test_service_validate_counts_mapped_target_table(tmp_path: Path) -> None:
     registry = FakeRegistry()
+    source_user = registry.source.snapshot.tables[0]
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=(replace(source_user, ref=TableRef("target_db", "app_users")),))
     service = MigrationApplicationService(registry)
     config_path = _write_config(
         tmp_path,
@@ -879,12 +1168,39 @@ tables:
     assert result.success is True
     assert registry.source.counted_tables == [TableRef(schema="public", name="users")]
     assert registry.target.counted_tables == [TableRef(schema="target_db", name="app_users")]
-    summary = (tmp_path / "reports" / "summary.json").read_text(encoding="utf-8")
+    assert result.output_dir is not None
+    summary = (result.output_dir / "summary.json").read_text(encoding="utf-8")
     assert "public.users -> target_db.app_users" in summary
 
 
-def test_service_validate_loads_prior_execution_artifacts(tmp_path: Path) -> None:
+def test_service_validation_fails_on_column_width_with_matching_data(tmp_path: Path) -> None:
     registry = FakeRegistry()
+    source = _typed_table("public", "users", {"payload": ("varchar(40)", CommonTypeKind.STRING, 40)})
+    actual = _typed_table("target_db", "users", {"payload": ("varchar(2)", CommonTypeKind.STRING, 2)})
+    registry.source.snapshot = SchemaSnapshot(tables=(source,))
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=(actual,))
+    service = MigrationApplicationService(registry)
+    config = _write_config(tmp_path)
+    report_dir = tmp_path / "reports"
+
+    result = service.run_validate(config=config, output_dir=report_dir)
+
+    assert result.status == "mismatched" and not result.success
+    assert result.output_dir is not None
+    report = json.loads((result.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert report["tables"][0]["row_count"]["status"] == report["tables"][0]["checksum"]["status"] == "matched"
+    column = next(item for item in report["schema_objects"] if item["object_name"] == "target_db.users.payload")
+    assert column["status"] == "mismatched"
+    assert "varchar(40)" in column["source_detail"] and "varchar(2)" in column["target_detail"]
+
+
+@pytest.mark.parametrize("artifact_success", [True, False])
+def test_service_validate_loads_prior_execution_artifacts(tmp_path: Path, artifact_success: bool) -> None:
+    registry = FakeRegistry()
+    registry.target_schema_source.snapshot = SchemaSnapshot(tables=tuple(
+        replace(table, ref=TableRef(schema="target_db", name=table.ref.name))
+        for table in registry.source.snapshot.tables
+    ))
     service = MigrationApplicationService(registry)
     config_path = _write_config(tmp_path)
     reports_dir = tmp_path / "reports"
@@ -897,7 +1213,7 @@ def test_service_validate_loads_prior_execution_artifacts(tmp_path: Path) -> Non
                         "schema": "target_db",
                         "table": "users",
                         "action": "create",
-                        "success": True,
+                        "success": artifact_success,
                         "message": "ok",
                         "ddl": "CREATE TABLE `target_db`.`users` (`id` int);",
                     }
@@ -909,13 +1225,80 @@ def test_service_validate_loads_prior_execution_artifacts(tmp_path: Path) -> Non
 
     result = service.run_validate(config=config_path, output_dir=reports_dir)
 
-    assert result.success is True
-    summary = json.loads((reports_dir / "summary.json").read_text(encoding="utf-8"))
+    assert result.success is artifact_success
+    assert result.status == ("matched" if artifact_success else "failed")
+    assert result.output_dir is not None
+    summary = json.loads((result.output_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["summary"]["execution_artifact_count"] == 1
     assert summary["execution_artifacts"][0]["object_name"] == "target_db.users"
 
 
-def test_dry_run_gate_blocks_destructive_policy_without_report(tmp_path: Path) -> None:
+def test_cli_full_migration_resume_and_retry_exit_nonzero_on_partial_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = FakeRegistry()
+    service = MigrationApplicationService(registry)
+    original_write = registry.target.write_batch
+
+    def write_batch(table: TableSchema, rows: tuple[dict, ...]) -> WriteResult:
+        if table.ref.name == "users":
+            return WriteResult(success=False, rows_written=0, message="forced failure")
+        return original_write(table, rows)
+
+    monkeypatch.setattr(registry.target, "write_batch", write_batch)
+    monkeypatch.setattr(cli, "_service", service)
+    monkeypatch.setattr(cli, "_tracked_console_events", lambda: QueueEventPublisher(Queue()))
+    config = _write_config(tmp_path)
+    checkpoint = tmp_path / "checkpoint.sqlite"
+    runner = CliRunner()
+
+    for command in ("migrate-data", "resume", "retry-failed"):
+        result = runner.invoke(cli.app, [command, "--config", str(config), "--checkpoint-db", str(checkpoint)])
+        assert result.exit_code == 2
+        assert "status=failed" in result.output
+    assert registry.target.written_tables == [TableRef(schema="target_db", name="orders")]
+
+
+def test_cli_validate_exits_nonzero_and_retains_mismatch_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = FakeRegistry()
+    monkeypatch.setattr(registry.target, "count_rows", lambda _table: 0)
+    monkeypatch.setattr(cli, "_service", MigrationApplicationService(registry))
+    config = _write_config(tmp_path)
+    reports = tmp_path / "reports"
+
+    result = CliRunner().invoke(cli.app, ["validate", "--config", str(config), "--output-dir", str(reports)])
+
+    assert result.exit_code == 2
+    assert "status=mismatched" in result.output
+    summary_path, = (reports / "validate").glob("*/summary.json")
+    assert str(summary_path.parent) in result.output
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert all(table["row_count"]["status"] == "mismatched" for table in summary["tables"])
+
+
+def test_cli_incremental_exits_nonzero_and_retains_failed_table_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = FakeRegistry()
+
+    def fail_incremental_read(*_args: object, **_kwargs: object) -> NoReturn:
+        raise RuntimeError("source stream failed")
+
+    monkeypatch.setattr(registry.source, "read_incremental_rows", fail_incremental_read, raising=False)
+    monkeypatch.setattr(registry.target, "rollback", lambda: None, raising=False)
+    monkeypatch.setattr(cli, "_service", MigrationApplicationService(registry))
+    config = _write_config(tmp_path, "incremental:\n  enabled: true\n  watermarks:\n    users:\n      column: id")
+    reports = tmp_path / "reports"
+
+    result = CliRunner().invoke(cli.app, ["migrate-incremental", "--config", str(config), "--output-dir", str(reports)])
+
+    assert result.exit_code == 2
+    assert "status=failed" in result.output
+    summary_path, = (reports / "migrate-incremental").glob("*/summary.json")
+    assert str(summary_path.parent) in result.output
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["status"] == "failed"
+    assert [table["status"] for table in summary["tables"]] == ["failed", "skipped"]
+    assert summary["tables"][0]["message"] == "source stream failed"
+
+
+def test_dry_run_gate_blocks_destructive_policy_with_an_unbound_report(tmp_path: Path) -> None:
     config_path = _write_config(
         tmp_path,
         """
@@ -924,12 +1307,46 @@ migration:
 """,
     )
     config = load_config(config_path)
+    report = tmp_path / "summary.html"
+    report.write_text("different migration review", encoding="utf-8")
+    config.migration.dry_run_report_path = str(report)
 
     decision = evaluate_dry_run_gate(config, None)
 
     assert decision.allowed is False
     assert decision.required is True
-    assert "Dry-run report is required" in decision.message
+
+
+def test_dry_run_approval_matches_scope_and_original_report(tmp_path: Path) -> None:
+    config = load_config(_write_config(tmp_path))
+    config.migration.existing_table_policy = ExistingTablePolicy.SYNC
+    selected = {"public.users"}
+    scope = DryRunScope.capture(config, selected, None)
+    report = tmp_path / "summary.html"
+    report.write_text("review of public.users", encoding="utf-8")
+    approval = DryRunApproval.capture(scope, report)
+
+    for group, field, value in (
+        ("source", "schema_name", "different_source"),
+        ("target", "database", "different_target"),
+        ("target", "schema_name", "same_database_other_schema"),
+        ("migration", "existing_table_policy", ExistingTablePolicy.OVERWRITE),
+    ):
+        changed = config.model_copy(deep=True)
+        setattr(getattr(changed, group), field, value)
+        assert approval.report_for(DryRunScope.capture(changed, selected, None)) is None
+
+    changed = config.model_copy(deep=True)
+    changed.tables["public.users"] = TableRunConfig(target_table="renamed")
+    assert approval.report_for(DryRunScope.capture(changed, selected, None)) is None
+    assert approval.report_for(DryRunScope.capture(config, None, None)) is None
+    assert approval.report_for(DryRunScope.capture(config, selected, SchemaSnapshot(tables=()))) is None
+
+    config.migration.batch_size += 1
+    current_scope = DryRunScope.capture(config, selected, None)
+    assert evaluate_dry_run_gate(config, approval.report_for(current_scope)).allowed
+    report.write_text("overwritten review", encoding="utf-8")
+    assert approval.report_for(current_scope) is None
 
 
 def test_event_to_view_caps_progress_at_one_hundred_percent() -> None:
@@ -985,7 +1402,7 @@ class FakeDdlGenerator:
     def generate_create_table(self, table_schema: TableSchema):
         from db_migrator.adapters.base import DdlResult
 
-        database = f"`{self._target_database}`." if self._target_database else ""
+        database = f"`{self._target_database or table_schema.ref.schema}`."
         return DdlResult(table_name=table_schema.ref.name, ddl=f"CREATE TABLE {database}`{table_schema.ref.name}` (`id` int)", warnings=())
 
 
@@ -1068,6 +1485,9 @@ class FakeAdapter:
         self.sync_keys.append((table_schema.ref.name, ("end",)))
 
     def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
         return None
 
     def count_rows(self, table: TableRef) -> int:

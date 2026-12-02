@@ -4,7 +4,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Protocol
 
-from db_migrator.schema.models import ReadCursor, RowBatch, RowData, SamplePosition, SchemaSnapshot, TableRef, TableSchema, WriteResult
+from db_migrator.config.models import WatermarkConfig
+from db_migrator.schema.models import ReadCursor, RowBatch, RowData, SamplePosition, SchemaSnapshot, TableRef, TableSchema, WatermarkPartition, WriteResult
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,12 @@ class SourceAdapter(Protocol):
     ) -> Iterator[RowBatch]:
         """Stream source rows in batches without materializing the full table."""
 
+    def read_incremental_rows(
+        self, table: TableRef, columns: tuple[str, ...], watermark: WatermarkConfig, batch_size: int,
+        *, partition: WatermarkPartition = WatermarkPartition.WINDOW,
+    ) -> Iterator[RowBatch]:
+        """Stream one partition of the source watermark."""
+
     def count_rows(self, table: TableRef) -> int:
         """Return the row count for one table."""
 
@@ -66,6 +73,14 @@ class TargetAdapter(Protocol):
 
     def upsert_batch(self, table_schema: TableSchema, rows: tuple[RowData, ...], keys: tuple[str, ...]) -> WriteResult:
         """Upsert one row batch to the target table."""
+
+    def fetch_rows_by_keys(
+        self, table_schema: TableSchema, keys: tuple[str, ...], rows: tuple[RowData, ...],
+    ) -> dict[tuple[object, ...], RowData]:
+        """Read target rows for the provided key values."""
+
+    def rollback(self) -> None:
+        """Discard all uncommitted target writes."""
 
     def count_rows(self, table: TableRef) -> int:
         """Return the row count for one table."""
