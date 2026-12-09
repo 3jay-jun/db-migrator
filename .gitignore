@@ -5,11 +5,7 @@ __pycache__/
 .tmp/
 .mypy_cache/
 .ruff_cache/
-config.yml
-config.local.yml
-config.dev.yml
-config.stg.yml
-config.prd.yml
+config*.yml
 dist/
 build/
 *.egg-info/
