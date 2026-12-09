@@ -85,10 +85,9 @@ class IncrementalMigrationReport:
     @property
     def status(self) -> str:
         statuses = {table.status for table in self.tables}
-        if "failed" in statuses:
-            return "failed"
-        if "skipped" in statuses:
-            return "skipped"
+        for status in ("recovery_required", "cancelled", "failed", "skipped"):
+            if status in statuses:
+                return status
         return "completed"
 
 
@@ -104,8 +103,9 @@ def migrate_incremental_tables(
     repair_watermark_gaps: bool = False,
     cancellation: CancellationToken | None = None,
 ) -> IncrementalMigrationReport:
-    results = tuple(
-        _migrate_one_incremental_table(
+    results: list[IncrementalTableResult] = []
+    for table in tables:
+        result = _migrate_one_incremental_table(
             table=table,
             source=source,
             target=target,
@@ -115,9 +115,10 @@ def migrate_incremental_tables(
             repair_watermark_gaps=repair_watermark_gaps,
             cancellation=cancellation,
         )
-        for table in tables
-    )
-    return IncrementalMigrationReport(job_id=job_id, delete_sync_supported=False, tables=results)
+        results.append(result)
+        if result.status in {"cancelled", "recovery_required"}:
+            break
+    return IncrementalMigrationReport(job_id=job_id, delete_sync_supported=False, tables=tuple(results))
 
 
 def _migrate_one_incremental_table(
@@ -182,11 +183,26 @@ def _migrate_one_incremental_table(
     committed_rows = committed_batches = committed_repairs = 0
     pending_rows = pending_batches = pending_repairs = 0
     message: str | None = None
+    status = "completed"
+    committing = False
+
+    def commit_pending() -> None:
+        nonlocal committing, committed_rows, committed_batches, committed_repairs
+        nonlocal pending_rows, pending_batches, pending_repairs
+        committing = True
+        target.commit()
+        committing = False
+        committed_rows += pending_rows
+        committed_batches += pending_batches
+        committed_repairs += pending_repairs
+        pending_rows = pending_batches = pending_repairs = 0
+
     try:
         for partition in _watermark_partitions(watermark):
             check_cancellation(cancellation)
             is_gap_check = partition is not WatermarkPartition.WINDOW
             if not is_gap_check and not repair_watermark_gaps and sum(gaps.values()):
+                status = "failed"
                 message = "Watermark gaps detected. Review the counts and rerun with --repair-watermark-gaps to apply them."
                 break
             for batch in source.read_incremental_rows(
@@ -209,17 +225,10 @@ def _migrate_one_incremental_table(
                 if is_gap_check:
                     pending_repairs += write_result.rows_written
                 if pending_rows >= migration_config.commit_interval:
-                    target.commit()
-                    committed_rows += pending_rows
-                    committed_batches += pending_batches
-                    committed_repairs += pending_repairs
-                    pending_rows = pending_batches = pending_repairs = 0
+                    commit_pending()
         check_cancellation(cancellation)
         if pending_batches:
-            target.commit()
-            committed_rows += pending_rows
-            committed_batches += pending_batches
-            committed_repairs += pending_repairs
+            commit_pending()
     except (Exception, KeyboardInterrupt) as exc:
         message = str(exc) or type(exc).__name__
         try:
@@ -229,12 +238,18 @@ def _migrate_one_incremental_table(
                 f"Incremental migration stopped for {table.ref.schema}.{table.ref.name}: {message}. "
                 f"Target rollback failed: {rollback_error}"
             ) from rollback_error
-        if isinstance(exc, KeyboardInterrupt):
-            raise
+        if committing:
+            status = "recovery_required"
+            message = f"Target commit outcome requires verification before retrying: {message}"
+        elif isinstance(exc, KeyboardInterrupt):
+            status = "cancelled"
+            message = "Migration cancelled by user."
+        else:
+            status = "failed"
 
     return IncrementalTableResult(
         table=table.ref,
-        status="failed" if message is not None else "completed",
+        status=status,
         rows_upserted=committed_rows,
         batches_upserted=committed_batches,
         watermark_column=watermark.column,

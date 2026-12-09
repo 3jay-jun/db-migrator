@@ -88,14 +88,17 @@ class FailingIncrementalTarget(FakeIncrementalTarget):
                 return WriteResult(success=False, rows_written=0, message="write rejected")
             if self.failure == "write_exception":
                 raise ValueError("write failed")
+            if self.failure == "cancelled":
+                raise KeyboardInterrupt
         return super().upsert_batch(table_schema, rows, keys)
 
     def commit(self) -> None:
-        if self.failure == "commit_exception" and ("users", 4) in self.pending:
-            raise ValueError("commit failed")
+        lost_acknowledgement = self.failure == "commit_exception" and ("users", 4) in self.pending
         self.committed.extend(self.pending)
         self.pending.clear()
         super().commit()
+        if lost_acknowledgement:
+            raise ValueError("commit acknowledgement lost")
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -238,8 +241,12 @@ def test_failed_watermark_repair_reports_only_committed_repair_rows() -> None:
     assert target.rollbacks == 1 and target.pending == []
 
 
-@pytest.mark.parametrize("failure", ["write_result", "write_exception", "commit_exception"])
-def test_incremental_failure_rolls_back_pending_rows_before_next_table(failure: str) -> None:
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [("write_result", "failed"), ("write_exception", "failed"),
+     ("commit_exception", "recovery_required"), ("cancelled", "cancelled")],
+)
+def test_incremental_failure_rolls_back_pending_rows_before_next_table(failure: str, expected_status: str) -> None:
     snapshot = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json"))
     source = FakeIncrementalSource({"users": [{"id": key} for key in range(1, 5)], "orders": [{"id": 7}]})
     target = FailingIncrementalTarget(failure)
@@ -255,11 +262,20 @@ def test_incremental_failure_rolls_back_pending_rows_before_next_table(failure: 
         ),
     )
 
-    assert report.status == "failed"
-    assert [(table.status, table.rows_upserted, table.batches_upserted) for table in report.tables] == [
-        ("failed", 2, 2), ("completed", 1, 1),
-    ]
-    assert target.committed == [("users", 1), ("users", 2), ("orders", 7)]
+    assert report.status == expected_status
+    assert (report.tables[0].status, report.tables[0].rows_upserted, report.tables[0].batches_upserted) == (
+        expected_status, 2, 2,
+    )
+    assert [table.table.name for table in report.tables] == (
+        ["users", "orders"] if expected_status == "failed" else ["users"]
+    )
+    expected_committed = [("users", 1), ("users", 2)]
+    if expected_status == "failed":
+        expected_committed.append(("orders", 7))
+    elif expected_status == "recovery_required":
+        expected_committed.extend((("users", 3), ("users", 4)))
+        assert "requires verification" in report.tables[0].message
+    assert target.committed == expected_committed
     assert target.rollbacks == 1
     assert target.pending == []
 

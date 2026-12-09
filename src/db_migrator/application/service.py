@@ -704,7 +704,8 @@ class MigrationApplicationService:
                     write_incremental_report(report, report_dir)
             return CommandResult(
                 command=command,
-                success=report.status != "failed",
+                success=report.status in {"completed", "skipped"},
+                details={"tables": report.tables},
                 message=(f"incremental_report={report_dir} status={report.status} tables={len(report.tables)} "
                          f"rows_upserted={report.rows_upserted} watermark_gaps={report.watermark_gaps}"),
                 job_id=original_config.job.name,
@@ -798,6 +799,7 @@ class MigrationApplicationService:
             return CommandResult(
                 command=command,
                 success=result.status == "completed",
+                details={"tables": result.tables},
                 message=(
                     f"job_id={result.job_id} status={result.status} tables={len(result.tables)} "
                     f"rows_written={result.rows_written} checkpoint={checkpoint_db}"

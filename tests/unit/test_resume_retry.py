@@ -259,7 +259,12 @@ def test_recovery_uses_last_commit_and_keeps_next_tables_isolated(tmp_path: Path
     assert first.tables[0].status == ("cancelled" if failure == "cancel" else "failed")
     assert first.tables[0].rows_written == first.tables[0].batches_written == 2
     assert store.latest_checkpoint_for_table("job", tables[0].ref).next_offset == 2
-    assert target.committed == [("users", 1), ("users", 2), ("orders", 7)]
+    expected_committed = [("users", 1), ("users", 2)]
+    if failure == "cancel":
+        assert [table.table.name for table in first.tables] == ["users"]
+    else:
+        expected_committed.append(("orders", 7))
+    assert target.committed == expected_committed
 
     target.failure = ""
     plan = build_retry_failed_plan("job", store) if retry else build_resume_plan("job", tables, store)
@@ -269,8 +274,64 @@ def test_recovery_uses_last_commit_and_keeps_next_tables_isolated(tmp_path: Path
     )
 
     assert result.status == "completed"
-    assert source.start_offsets[-1] == ("users", 2)
-    assert target.committed == [("users", 1), ("users", 2), ("orders", 7), ("users", 3), ("users", 4), ("users", 5)]
+    assert ("users", 2) in source.start_offsets
+    expected_committed.extend(("users", key) for key in (3, 4, 5))
+    if failure == "cancel":
+        expected_committed.append(("orders", 7))
+    assert target.committed == expected_committed
+
+
+def test_full_migration_stops_on_lost_commit_acknowledgement_and_reconciles_before_replay(tmp_path: Path) -> None:
+    class ReceiptTransactionTarget(TransactionTarget):
+        def __init__(self) -> None:
+            super().__init__("")
+            self.pending_receipt: str | None = None
+            self.committed_receipt: str | None = None
+
+        def commit_identity(self, table: TableSchema) -> str:
+            return f"target/{table.ref.name}"
+
+        def prepare_commit_receipt(self, table: TableSchema, key: str) -> None:
+            pass
+
+        def record_commit_receipt(self, table: TableSchema, key: str, token: str) -> None:
+            self.pending_receipt = token
+
+        def has_commit_receipt(self, table: TableSchema, key: str, token: str) -> bool:
+            return self.committed_receipt == token
+
+        def commit(self) -> None:
+            first_commit = self.committed_receipt is None
+            super().commit()
+            self.committed_receipt = self.pending_receipt
+            if first_commit:
+                raise OSError("commit acknowledgement lost")
+
+    tables = _snapshot().tables
+    store = CheckpointStore(tmp_path / "checkpoint.sqlite")
+    source = CursorRecordingSource({"users": [{"id": key} for key in (1, 2, 3)], "orders": [{"id": 7}]})
+    target = ReceiptTransactionTarget()
+    publisher = QueueEventPublisher(Queue())
+    config = MigrationConfig(batch_size=1, commit_interval=2)
+
+    first = migrate_tables(
+        job_id="job", tables=tables, source=source, target=target, checkpoint_store=store,
+        event_publisher=publisher, migration_config=config,
+    )
+
+    assert first.status == "recovery_required"
+    assert [table.table.name for table in first.tables] == ["users"]
+    assert store.pending_commit_for("job", tables[0].ref) is not None
+    assert target.committed == [("users", 1), ("users", 2)]
+
+    resumed = migrate_tables(
+        job_id="job", tables=tables, source=source, target=target, checkpoint_store=store,
+        event_publisher=publisher, migration_config=config, resume_plan=build_resume_plan("job", tables, store),
+    )
+
+    assert resumed.status == "completed"
+    assert store.pending_commit_for("job", tables[0].ref) is None
+    assert target.committed == [("users", 1), ("users", 2), ("users", 3), ("orders", 7)]
 
 
 def test_failed_checkpoint_write_after_group_commit_recovers_from_end_of_commit(

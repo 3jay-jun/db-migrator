@@ -79,6 +79,9 @@ class TargetAdapter(Protocol):
     ) -> dict[tuple[object, ...], RowData]:
         """Read target rows for the provided key values."""
 
+    def commit(self) -> None:
+        """Commit pending target writes."""
+
     def rollback(self) -> None:
         """Discard all uncommitted target writes."""
 

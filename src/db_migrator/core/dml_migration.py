@@ -111,6 +111,8 @@ class DmlMigrationResult:
     @property
     def status(self) -> str:
         statuses = {table.status for table in self.tables}
+        if "recovery_required" in statuses:
+            return "recovery_required"
         if statuses & {"failed", "blocked"}:
             return "failed"
         if "cancelled" in statuses:
@@ -184,8 +186,9 @@ def migrate_tables(
 
     # A shared target connection can only own one table transaction at a time.
     if migration_config.parallel_table_count == 1 or target_factory is None:
-        results = [
-            item if isinstance(item, TableMigrationResult) else _migrate_one_table(
+        results: list[TableMigrationResult] = []
+        for item in work_items:
+            result = item if isinstance(item, TableMigrationResult) else _migrate_one_table(
                 job_id=job_id,
                 table=item,
                 source=source,
@@ -198,8 +201,9 @@ def migrate_tables(
                 close_target=False,
                 cancellation=cancellation,
             )
-            for item in work_items
-        ]
+            results.append(result)
+            if result.status == "recovery_required" or (result.status == "cancelled" and cancellation is None):
+                break
     else:
         results = [item for item in work_items if isinstance(item, TableMigrationResult)]
         pending_tables = [item for item in work_items if isinstance(item, TableSchema)]
@@ -299,7 +303,8 @@ def _migrate_one_table_with_target(
         checkpoint_store.commit_key(job_id, table.ref, receipt_identity)
         if receipt_identity is not None and migration_config.checkpoint_resume else None
     )
-    intent = checkpoint_store.pending_commit_for(job_id, table.ref)
+    initial_intent = checkpoint_store.pending_commit_for(job_id, table.ref)
+    intent = initial_intent
     started_at = monotonic()
     event_publisher.publish(
         MigrationEvent(
@@ -404,6 +409,15 @@ def _migrate_one_table_with_target(
             target.end_sync_keys(table)
             check_cancellation(cancellation)
             commit_with_receipt(batches_written + 1, committed_cursor)
+        checkpoint_store.save_table_completed(
+            job_id=job_id,
+            table=table.ref,
+            batch_number=batches_written,
+            next_offset=committed_cursor.offset,
+            committed_rows=rows_written,
+            cursor=committed_cursor,
+            pending=intent,
+        )
     except (Exception, KeyboardInterrupt) as exc:
         message = str(exc) or type(exc).__name__
         try:
@@ -413,8 +427,15 @@ def _migrate_one_table_with_target(
                 f"Migration stopped for {table.ref.schema}.{table.ref.name}: {message}. "
                 f"Target rollback failed: {rollback_error}"
             ) from rollback_error
-        cancelled = isinstance(exc, KeyboardInterrupt)
-        if cancelled:
+        recovery_required = intent is not None and intent is not initial_intent
+        cancelled = isinstance(exc, KeyboardInterrupt) and not recovery_required
+        status = "failed"
+        if recovery_required:
+            status = "recovery_required"
+            message = f"Target commit or checkpoint outcome requires reconciliation before replay: {message}"
+            event_publisher.publish(_table_failed_event(job_id, table, message))
+        elif cancelled:
+            status = "cancelled"
             message = "Migration cancelled by user."
             if intent is None:
                 checkpoint_store.save_table_cancelled(
@@ -435,21 +456,12 @@ def _migrate_one_table_with_target(
             event_publisher.publish(_table_failed_event(job_id, table, message))
         return TableMigrationResult(
             table=table.ref,
-            status="cancelled" if cancelled else "failed",
+            status=status,
             rows_written=committed_rows,
             batches_written=committed_batches,
             message=message,
         )
 
-    checkpoint_store.save_table_completed(
-        job_id=job_id,
-        table=table.ref,
-        batch_number=batches_written,
-        next_offset=committed_cursor.offset,
-        committed_rows=rows_written,
-        cursor=committed_cursor,
-        pending=intent,
-    )
     event_publisher.publish(
         MigrationEvent(
             job_id=job_id,
