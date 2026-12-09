@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 
-from db_migrator.config.models import ExistingTablePolicy, SafetyConfig, TargetConfig, TargetEnvironment
+from db_migrator.config.models import AppConfig, ExistingTablePolicy, SafetyConfig, TargetConfig, TargetEnvironment
 
 
 class SafetyDecisionStatus(StrEnum):
@@ -40,6 +41,29 @@ class SafetyDecision:
 
 
 class TargetSafetyGuard:
+    def evaluate_config(
+        self,
+        config: AppConfig,
+        *,
+        table_count: int,
+        destructive_table_count: int,
+        estimated_rows: int | None = None,
+        dry_run_report_path: Path | None = None,
+    ) -> SafetyDecision:
+        configured_path = config.migration.dry_run_report_path
+        report_path = dry_run_report_path if dry_run_report_path is not None else Path(configured_path) if configured_path else None
+        return self.evaluate(
+            SafetyGuardInput(
+                target=config.target,
+                safety=config.safety,
+                existing_table_policy=config.migration.existing_table_policy,
+                table_count=table_count,
+                estimated_rows=estimated_rows,
+                dry_run_report_exists=report_path is not None and report_path.is_file(),
+                destructive_table_count=destructive_table_count,
+            )
+        )
+
     def evaluate(self, guard_input: SafetyGuardInput) -> SafetyDecision:
         warnings: list[str] = []
         blocking_reasons: list[str] = []
@@ -69,7 +93,7 @@ class TargetSafetyGuard:
         )
 
 
-def _is_destructive_policy(existing_table_policy: ExistingTablePolicy) -> bool:
+def is_destructive_policy(existing_table_policy: ExistingTablePolicy) -> bool:
     return existing_table_policy in {
         ExistingTablePolicy.SYNC,
         ExistingTablePolicy.TRUNCATE_RELOAD,
@@ -80,7 +104,7 @@ def _is_destructive_policy(existing_table_policy: ExistingTablePolicy) -> bool:
 def _has_destructive_work(guard_input: SafetyGuardInput) -> bool:
     if guard_input.destructive_table_count is not None:
         return guard_input.destructive_table_count > 0
-    return _is_destructive_policy(guard_input.existing_table_policy)
+    return is_destructive_policy(guard_input.existing_table_policy)
 
 
 def _has_production_keyword(target: TargetConfig) -> bool:

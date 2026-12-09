@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from db_migrator.config.models import Dbms
 from db_migrator.schema.dialect import qualified_table_name, quote_identifier
-from db_migrator.schema.models import ColumnSchema, ForeignKeySchema, IndexSchema, SchemaObjectKind, SchemaObjectSummary, SchemaSnapshot, TableRef, TableSchema
+from db_migrator.schema.models import ColumnSchema, ForeignKeySchema, IndexSchema, ReferentialAction, SchemaObjectKind, SchemaObjectSummary, SchemaSnapshot, TableRef, TableSchema
+from db_migrator.schema.type_mapping import mysql_unsigned_integer_base
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,21 @@ def build_index_plan(snapshot: SchemaSnapshot, *, target_dbms: Dbms) -> tuple[In
         for table in snapshot.tables
         for index in table.indexes
     )
+
+
+def pending_schema_objects(expected: SchemaSnapshot, actual: SchemaSnapshot) -> SchemaSnapshot:
+    indexes = {_index_key(table.ref, index): _index_signature(index) for table in actual.tables for index in table.indexes}
+    foreign_keys = {
+        _foreign_key_key(table.ref, fk): _foreign_key_signature(fk) for table in actual.tables for fk in table.foreign_keys
+    }
+    return replace(expected, tables=tuple(
+        replace(
+            table,
+            indexes=tuple(index for index in table.indexes if indexes.get(_index_key(table.ref, index)) != _index_signature(index)),
+            foreign_keys=tuple(fk for fk in table.foreign_keys if foreign_keys.get(_foreign_key_key(table.ref, fk)) != _foreign_key_signature(fk)),
+        )
+        for table in expected.tables
+    ))
 
 
 def compare_schema_objects(source: SchemaSnapshot, target: SchemaSnapshot) -> tuple[SchemaObjectComparison, ...]:
@@ -446,8 +462,8 @@ def _object_key(schema_object: SchemaObjectSummary) -> tuple[str, str, str]:
     return (schema_object.kind.value, schema_object.schema, schema_object.name)
 
 
-def _index_signature(index: IndexSchema) -> tuple[tuple[str, ...], bool, str | None]:
-    return (index.columns, index.unique, index.method.lower() if index.method else None)
+def _index_signature(index: IndexSchema) -> tuple[tuple[str, ...], bool, str]:
+    return (index.columns, index.unique, (index.method or "btree").lower())
 
 
 def _index_label(table: TableRef, index: IndexSchema) -> str:
@@ -460,8 +476,15 @@ def _index_detail(index: IndexSchema) -> str:
     return f"{unique}, columns=({', '.join(index.columns)}){method}"
 
 
-def _foreign_key_signature(foreign_key: ForeignKeySchema) -> tuple[tuple[str, ...], tuple[str, str], tuple[str, ...]]:
-    return (foreign_key.columns, (foreign_key.referenced_table.schema, foreign_key.referenced_table.name), foreign_key.referenced_columns)
+def _foreign_key_signature(foreign_key: ForeignKeySchema) -> tuple[tuple[str, ...], TableRef, tuple[str, ...], ReferentialAction, ReferentialAction]:
+    return (
+        foreign_key.columns, foreign_key.referenced_table, foreign_key.referenced_columns,
+        _immediate_referential_action(foreign_key.on_delete), _immediate_referential_action(foreign_key.on_update),
+    )
+
+
+def _immediate_referential_action(action: ReferentialAction) -> ReferentialAction:
+    return ReferentialAction.NO_ACTION if action is ReferentialAction.RESTRICT else action
 
 
 def _foreign_key_label(table: TableRef, foreign_key: ForeignKeySchema) -> str:
@@ -472,7 +495,8 @@ def _foreign_key_detail(foreign_key: ForeignKeySchema) -> str:
     referenced_table = f"{foreign_key.referenced_table.schema}.{foreign_key.referenced_table.name}"
     return (
         f"columns=({', '.join(foreign_key.columns)}), "
-        f"references={referenced_table}({', '.join(foreign_key.referenced_columns)})"
+        f"references={referenced_table}({', '.join(foreign_key.referenced_columns)}), "
+        f"on delete={foreign_key.on_delete.value}, on update={foreign_key.on_update.value}"
     )
 
 
@@ -491,11 +515,16 @@ def _column_detail(column: ColumnSchema | None) -> str:
     return f"type={column.common_type.kind.value}, source_type={column.source_type}, {nullable}{default}{generated}{auto_increment}"
 
 
-def _column_signature(column: ColumnSchema) -> tuple[str, bool, str | None, bool, str | None]:
+def _column_signature(column: ColumnSchema) -> tuple[str, int | None, int | None, int | None, str | None, bool, str | None, bool, str | None]:
+    common = column.common_type
     return (
-        column.common_type.kind.value,
+        common.kind.value,
+        common.length,
+        common.precision,
+        common.scale,
+        mysql_unsigned_integer_base(column.source_type),
         column.nullable,
-        column.default,
+        None if column.default == "NULL" else column.default,
         column.is_generated,
         column.generation_expression,
     )

@@ -42,6 +42,20 @@ target:
     assert config.target.environment is TargetEnvironment.DEV
 
 
+@pytest.mark.parametrize("dbms", ["mysql", "mariadb"])
+@pytest.mark.parametrize(("schema_field", "expected"), [("", "legacy"), ("  schema: ''", "legacy"), ("  schema: public", "public")])
+def test_load_config_resolves_mysql_source_schema(tmp_path: Path, dbms: str, schema_field: str, expected: str) -> None:
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        f"source:\n  dbms: {dbms}\n  database: legacy\n{schema_field}\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+
+    assert config.source.schema_name == expected
+
+
 def test_load_config_reads_table_run_config(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yml"
     config_path.write_text(

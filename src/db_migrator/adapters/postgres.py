@@ -10,14 +10,16 @@ from typing import Any, Callable, Iterable, Protocol
 from uuid import UUID
 
 from db_migrator.adapters.base import DdlResult, ExecutionResult
+from db_migrator.adapters.commit_receipts import COMMIT_RECEIPT_TABLE, SqlCommitReceipts
 from db_migrator.adapters.connection_reuse import ReusableConnection
-from db_migrator.adapters.error_detail import connection_test_failure_message, safe_error_detail
+from db_migrator.adapters.error_detail import connection_test_failure_message, safe_error_detail, upsert_key_conflict_message
 from db_migrator.config.models import Dbms, SourceConfig, TargetConfig, WatermarkConfig
 from db_migrator.schema.common_types import CommonType, CommonTypeKind
 from db_migrator.schema.models import (
     ColumnSchema,
     CursorStrategy,
     ForeignKeySchema,
+    ReferentialAction,
     IndexSchema,
     PrimaryKey,
     ReadCursor,
@@ -29,11 +31,13 @@ from db_migrator.schema.models import (
     SchemaSnapshot,
     TableRef,
     TableSchema,
+    WatermarkPartition,
     WriteResult,
 )
-from db_migrator.schema.dialect import qualified_table_name, quote_postgres_identifier
+from db_migrator.schema.dialect import qualified_table_name, quote_postgres_identifier, watermark_where_clause
 from db_migrator.schema.table_selection import writable_columns as schema_writable_columns
-from db_migrator.schema.type_mapping import common_type_to_postgres, postgres_type_to_common
+from db_migrator.schema.type_mapping import common_type_to_postgres, postgres_type_to_common, render_column_type
+from db_migrator.schema.value_conversion import decode_bit_boolean
 
 
 class PostgresAdapterError(RuntimeError):
@@ -54,6 +58,9 @@ class PostgresTargetAdapter:
         self._config = config
         self._dml_connection = None
         self._validation_connection = ReusableConnection(lambda: self._connect(), autocommit=True)
+        self.commit_receipts = SqlCommitReceipts(
+            config.dbms, self.execute_ddl, self._ensure_dml_connection, self._validation_connection.get,
+        )
 
     def test_connection(self) -> bool:
         try:
@@ -149,6 +156,8 @@ class PostgresTargetAdapter:
                 cursor.executemany(sql, values)
             return WriteResult(success=True, rows_written=len(rows), message="Batch upserted.")
         except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23505":
+                raise PostgresAdapterError(upsert_key_conflict_message(table_schema.ref, keys)) from exc
             raise PostgresAdapterError(
                 f"Failed to upsert target batch for table: {table_schema.ref.name}. detail={safe_error_detail(exc)}"
             ) from exc
@@ -159,16 +168,21 @@ class PostgresTargetAdapter:
         writable_columns = schema_writable_columns(table_schema)
         table_sql = _qualified_postgres_table_name(table_schema)
         column_sql = ", ".join(_quote_postgres_identifier(column) for column in writable_columns)
-        where_sql, params = _postgres_key_lookup_predicate(keys, rows)
+        lookup_size = 65_535 // len(keys) if keys else len(rows)
+        found: dict[tuple[object, ...], RowData] = {}
         try:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
-                    cursor.execute(f"select {column_sql} from {table_sql} where {where_sql}", params)
-                    fetched_rows = cursor.fetchall()
-            return {_result_row_key(_result_row_dict(row, writable_columns), keys): _result_row_dict(row, writable_columns) for row in fetched_rows}
+                    for offset in range(0, len(rows), lookup_size):
+                        where_sql, params = _postgres_key_lookup_predicate(table_schema, keys, rows[offset:offset + lookup_size])
+                        cursor.execute(f"select {column_sql} from {table_sql} where {where_sql}", params)
+                        for row in cursor.fetchall():
+                            row_data = _result_row_dict(row, writable_columns)
+                            found[_result_row_key(row_data, keys)] = row_data
+            return found
         except Exception as exc:
             raise PostgresAdapterError(
-                f"Failed to fetch target rows for sync comparison: {table_schema.ref.name}. detail={safe_error_detail(exc)}"
+                f"Failed to fetch target rows for comparison: {table_schema.ref.name}. detail={safe_error_detail(exc)}"
             ) from exc
 
     def count_rows(self, table: TableRef) -> int:
@@ -210,7 +224,7 @@ class PostgresTargetAdapter:
         temp_table = _postgres_sync_temp_table_name(table_schema)
         key_sql = ", ".join(_quote_postgres_identifier(key) for key in keys)
         placeholders = ", ".join(["%s"] * len(keys))
-        values = [tuple(row.get(key) for key in keys) for row in rows]
+        values = [_postgres_row_values(table_schema, row, keys) for row in rows]
         try:
             connection = self._ensure_dml_connection()
             with connection.cursor() as cursor:
@@ -288,6 +302,10 @@ class PostgresTargetAdapter:
         if self._dml_connection is not None:
             self._dml_connection.commit()
 
+    def rollback(self) -> None:
+        if self._dml_connection is not None:
+            self._dml_connection.rollback()
+
     def close(self) -> None:
         self._validation_connection.close()
         if self._dml_connection is not None:
@@ -342,7 +360,7 @@ class PostgresDdlGenerator:
         return DdlResult(table_name=table_name, ddl=ddl, warnings=warnings)
 
     def _column_definition(self, column: ColumnSchema) -> str:
-        column_type = self._target_type_mapper(column.common_type)
+        column_type = render_column_type(column, self._target_type_mapper)
         null_sql = "NULL" if column.nullable else "NOT NULL"
         return f"  {_quote_postgres_identifier(column.name)} {column_type} {null_sql}"
 
@@ -391,6 +409,8 @@ class PostgresSourceAdapter:
         grouped_columns: dict[str, list[ColumnSchema]] = defaultdict(list)
         for row in columns:
             table_name = str(row["table_name"])
+            if table_name.casefold() == COMMIT_RECEIPT_TABLE:
+                continue
             column_name = str(row["column_name"])
             source_type = _format_source_type(row)
             is_generated = row["is_generated"] == "ALWAYS"
@@ -540,6 +560,8 @@ class PostgresSourceAdapter:
         columns: tuple[str, ...],
         watermark: WatermarkConfig,
         batch_size: int,
+        *,
+        partition: WatermarkPartition = WatermarkPartition.WINDOW,
     ) -> Iterator[RowBatch]:
         if batch_size <= 0:
             raise PostgresAdapterError("batch_size must be greater than zero.")
@@ -550,7 +572,7 @@ class PostgresSourceAdapter:
                     server_cursor.itersize = batch_size
                     column_sql = ", ".join(_quote_postgres_identifier(column) for column in columns)
                     table_sql = _qualified_postgres_table_ref(table)
-                    where_sql, params = _watermark_where_clause(watermark)
+                    where_sql, params = watermark_where_clause(Dbms.POSTGRESQL, watermark, partition)
                     server_cursor.execute(
                         f"select {column_sql} from {table_sql} {where_sql} order by {_quote_postgres_identifier(watermark.column)}",
                         params,
@@ -652,25 +674,30 @@ class PostgresSourceAdapter:
     def _fetch_foreign_keys(self, connection: Any, schema: str) -> dict[str, list[ForeignKeySchema]]:
         query = """
             select
-                tc.constraint_name,
-                kcu.table_name,
-                kcu.column_name,
-                ccu.table_schema as referenced_schema,
-                ccu.table_name as referenced_table,
-                ccu.column_name as referenced_column
-            from information_schema.table_constraints tc
-            join information_schema.key_column_usage kcu
-              on tc.constraint_name = kcu.constraint_name
-             and tc.table_schema = kcu.table_schema
-             and tc.table_name = kcu.table_name
-            join information_schema.constraint_column_usage ccu
-              on ccu.constraint_name = tc.constraint_name
-             and ccu.table_schema = tc.table_schema
-            where tc.constraint_type = 'FOREIGN KEY'
-              and tc.table_schema = %s
-            order by kcu.table_name, tc.constraint_name, kcu.ordinal_position
+                fk.conname as constraint_name,
+                child.relname as table_name,
+                child_column.attname as column_name,
+                parent_schema.nspname as referenced_schema,
+                parent.relname as referenced_table,
+                parent_column.attname as referenced_column,
+                fk.confdeltype::text as delete_action,
+                fk.confupdtype::text as update_action
+            from pg_constraint fk
+            join pg_class child on child.oid = fk.conrelid
+            join pg_namespace child_schema on child_schema.oid = child.relnamespace
+            join pg_class parent on parent.oid = fk.confrelid
+            join pg_namespace parent_schema on parent_schema.oid = parent.relnamespace
+            join unnest(fk.conkey, fk.confkey) with ordinality as keys(child_attnum, parent_attnum, ordinal_position) on true
+            join pg_attribute child_column on child_column.attrelid = child.oid and child_column.attnum = keys.child_attnum
+            join pg_attribute parent_column on parent_column.attrelid = parent.oid and parent_column.attnum = keys.parent_attnum
+            where fk.contype = 'f' and child_schema.nspname = %s
+            order by child.relname, fk.conname, keys.ordinal_position
         """
-        grouped: dict[tuple[str, str, str, str], dict[str, list[str] | str]] = {}
+        actions = {
+            "a": ReferentialAction.NO_ACTION, "r": ReferentialAction.RESTRICT, "c": ReferentialAction.CASCADE,
+            "n": ReferentialAction.SET_NULL, "d": ReferentialAction.SET_DEFAULT,
+        }
+        grouped: dict[tuple[str, str, str, str, ReferentialAction, ReferentialAction], dict[str, list[str]]] = {}
         with connection.cursor() as cursor:
             cursor.execute(query, (schema,))
             for row in cursor.fetchall():
@@ -679,6 +706,8 @@ class PostgresSourceAdapter:
                     str(row["constraint_name"]),
                     str(row["referenced_schema"]),
                     str(row["referenced_table"]),
+                    actions[str(row.get("delete_action", "a"))],
+                    actions[str(row.get("update_action", "a"))],
                 )
                 grouped.setdefault(
                     key,
@@ -691,13 +720,15 @@ class PostgresSourceAdapter:
                 grouped[key]["referenced_columns"].append(str(row["referenced_column"]))
 
         foreign_keys: dict[str, list[ForeignKeySchema]] = defaultdict(list)
-        for (table_name, constraint_name, referenced_schema, referenced_table), values in grouped.items():
+        for (table_name, constraint_name, referenced_schema, referenced_table, on_delete, on_update), values in grouped.items():
             foreign_keys[table_name].append(
                 ForeignKeySchema(
                     name=constraint_name,
                     columns=tuple(values["columns"]),
                     referenced_table=TableRef(schema=referenced_schema, name=referenced_table),
                     referenced_columns=tuple(values["referenced_columns"]),
+                    on_delete=on_delete,
+                    on_update=on_update,
                 )
             )
         return foreign_keys
@@ -930,8 +961,14 @@ def _postgres_cell_value(value: object, column: ColumnSchema) -> object:
             raise PostgresAdapterError("psycopg JSON adapter is unavailable. Install project dependencies first.") from exc
         json_value = json.loads(value) if isinstance(value, str) else value
         return Jsonb(json_value)
-    if column.common_type.kind is CommonTypeKind.BOOLEAN and isinstance(value, int):
-        return bool(value)
+    if column.common_type.kind is CommonTypeKind.BOOLEAN:
+        if isinstance(value, int):
+            return bool(value)
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            decoded = decode_bit_boolean(value)
+            if decoded is None:
+                raise PostgresAdapterError(f"Boolean column {column.name} requires a single binary bit (0 or 1).")
+            return decoded
     if column.common_type.kind is CommonTypeKind.UUID and isinstance(value, str):
         return UUID(value)
     if column.common_type.kind is CommonTypeKind.BINARY and isinstance(value, memoryview):
@@ -939,21 +976,6 @@ def _postgres_cell_value(value: object, column: ColumnSchema) -> object:
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     return value
-
-
-def _watermark_where_clause(watermark: WatermarkConfig) -> tuple[str, tuple[str, ...]]:
-    clauses = []
-    params = []
-    column = _quote_postgres_identifier(watermark.column)
-    if watermark.start_value is not None:
-        clauses.append(f"{column} >= %s")
-        params.append(watermark.start_value)
-    if watermark.end_value is not None:
-        clauses.append(f"{column} < %s")
-        params.append(watermark.end_value)
-    if not clauses:
-        return "", ()
-    return "where " + " and ".join(clauses), tuple(params)
 
 
 def _postgres_upsert_update_sql(update_columns: tuple[str, ...], keys: tuple[str, ...]) -> str:
@@ -964,12 +986,14 @@ def _postgres_upsert_update_sql(update_columns: tuple[str, ...], keys: tuple[str
     )
 
 
-def _postgres_key_lookup_predicate(keys: tuple[str, ...], rows: tuple[RowData, ...]) -> tuple[str, tuple[object, ...]]:
+def _postgres_key_lookup_predicate(
+    table_schema: TableSchema, keys: tuple[str, ...], rows: tuple[RowData, ...],
+) -> tuple[str, tuple[object, ...]]:
     row_predicates: list[str] = []
     params: list[object] = []
     for row in rows:
         row_predicates.append("(" + " AND ".join(f"{_quote_postgres_identifier(key)} = %s" for key in keys) + ")")
-        params.extend(row.get(key) for key in keys)
+        params.extend(_postgres_row_values(table_schema, row, keys))
     return " OR ".join(row_predicates), tuple(params)
 
 

@@ -16,7 +16,9 @@ def jigration_stylesheet() -> str:
     }
 
     QMainWindow,
-    QWidget#appRoot {
+    QWidget#appRoot,
+    QWidget#workspace,
+    QScrollArea#workspaceScroll {
         background: #F3F4F6;
     }
 
@@ -35,6 +37,14 @@ def jigration_stylesheet() -> str:
     QLabel#sectionTitle {
         color: #111827;
         font-size: 15px;
+        font-weight: 700;
+    }
+
+    QLabel#operationStatus {
+        background: #E8EEF5;
+        border-radius: 7px;
+        color: #344054;
+        padding: 5px 10px;
         font-weight: 700;
     }
 
@@ -208,6 +218,13 @@ def jigration_stylesheet() -> str:
 
     QPushButton#primaryButton:hover {
         background: #1D4ED8;
+    }
+
+    QPushButton#primaryButton:disabled,
+    QPushButton#primaryButton:disabled:hover {
+        border-color: #D0D5DD;
+        background: #D0D5DD;
+        color: #667085;
     }
 
     QPushButton#textButton {

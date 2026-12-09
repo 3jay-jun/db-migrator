@@ -6,7 +6,7 @@ from dataclasses import asdict
 from html import escape
 from pathlib import Path
 
-from db_migrator.core.validation import ValidationReport, ValidationStatus
+from db_migrator.core.validation import ChecksumMethod, ValidationReport, ValidationStatus
 from db_migrator.reports.labels import display_timestamp, option_label, result_label
 
 
@@ -47,6 +47,9 @@ def _write_csv(report: ValidationReport, output_path: Path) -> None:
                 "정상샘플_수",
                 "원본_체크섬",
                 "대상_체크섬",
+                "체크섬_방식",
+                "비교한_PK_구간_수",
+                "불일치_PK_구간_수",
             ]
         )
         for table in _visible_table_results(report):
@@ -67,6 +70,9 @@ def _write_csv(report: ValidationReport, output_path: Path) -> None:
                     metrics["matched_sample_count"],
                     table.checksum.source_checksum,
                     table.checksum.target_checksum,
+                    metrics["checksum_method"],
+                    metrics["pk_range_checked_ranges"],
+                    metrics["pk_range_mismatched_ranges"],
                 ]
             )
 
@@ -800,6 +806,9 @@ def _table_metrics(table) -> dict[str, int | str | None]:
         "matched_sample_count": len(table.checksum.matched_samples),
         "row_count_status": table.row_count.status,
         "checksum_status": table.checksum.status,
+        "checksum_method": table.checksum.method,
+        "pk_range_checked_ranges": table.checksum.pk_range.checked_ranges if table.checksum.pk_range is not None else None,
+        "pk_range_mismatched_ranges": table.checksum.pk_range.mismatched_ranges if table.checksum.pk_range is not None else None,
     }
 
 
@@ -943,6 +952,8 @@ def _write_execution_artifacts(report: ValidationReport, output_path: Path) -> N
 
 def _verification_audit_rows(report: ValidationReport) -> tuple[str, ...]:
     table_count = len(report.tables)
+    range_mode = any(table.checksum.method == ChecksumMethod.PK_RANGE for table in report.tables)
+    checked_ranges = sum(table.checksum.pk_range.checked_ranges for table in report.tables if table.checksum.pk_range is not None)
     return (
         _verification_audit_row(
             category="행 수 검증",
@@ -952,11 +963,12 @@ def _verification_audit_rows(report: ValidationReport) -> tuple[str, ...]:
             evidence="원본/대상 DB에서 테이블별 행 수를 조회해 비교했습니다.",
         ),
         _verification_audit_row(
-            category="검산 샘플 검증",
-            basis="source sample checksum vs target sample checksum",
+            category="PK 구간 체크섬" if range_mode else "검산 샘플 검증",
+            basis="원본 PK 구간 vs 동일 키의 대상 행" if range_mode else "source sample checksum vs target sample checksum",
             target_count=table_count,
             issue_count=sum(1 for table in report.tables if table.checksum.status in {ValidationStatus.MISMATCHED, ValidationStatus.FAILED}),
-            evidence="PK 또는 정렬 가능한 기준으로 상/하위 샘플을 정규화해 checksum을 비교했습니다.",
+            evidence=(f"원본 PK 순서의 {checked_ranges}개 구간을 대조하고 대상 전체 행 수를 확인했습니다." if range_mode
+                      else "PK 또는 정렬 가능한 기준으로 상/하위 샘플을 정규화해 checksum을 비교했습니다."),
         ),
         _verification_audit_row(
             category="DDL/스키마 검증",
@@ -1262,7 +1274,7 @@ def _issue_rows(table) -> str:
             _issue_row(
                 schema=str(metrics["schema"]),
                 table=str(metrics["table"]),
-                validation="checksum",
+                validation="pk_range_checksum" if table.checksum.method == ChecksumMethod.PK_RANGE else "checksum",
                 status=table.checksum.status,
                 detail=_checksum_detail(table),
                 action=_checksum_action(table),
@@ -1343,6 +1355,15 @@ def _row_count_detail(table) -> str:
 
 
 def _checksum_detail(table) -> str:
+    coverage = table.checksum.pk_range
+    if coverage is not None:
+        detail = f"PK 구간 {coverage.checked_ranges}개 비교, 불일치 {coverage.mismatched_ranges}개."
+        if coverage.first_mismatched_range is not None:
+            start, end = coverage.first_mismatched_range
+            detail += f" 첫 구간 {start} ~ {end}."
+        if table.checksum.message:
+            detail += f" {table.checksum.message}"
+        return escape(detail)
     if table.checksum.message:
         return escape(table.checksum.message)
     if table.checksum.differences:
@@ -1371,6 +1392,10 @@ def _row_count_action(table) -> str:
 
 
 def _checksum_action(table) -> str:
+    if table.checksum.method == ChecksumMethod.PK_RANGE:
+        if table.checksum.status == ValidationStatus.FAILED:
+            return "기본키 매핑과 원본/대상 조회 권한을 확인한 뒤 validate를 다시 실행하세요."
+        return "불일치 PK 구간과 대상에만 있는 행을 확인한 뒤 validate를 다시 실행하세요."
     if table.checksum.status == ValidationStatus.FAILED:
         return "샘플 조회 권한, 지원하지 않는 컬럼 값, 정규화 설정을 확인하세요."
     if not table.checksum.differences:
@@ -1413,6 +1438,7 @@ def _validation_label(validation: str) -> str:
     return {
         "row_count": "행 수",
         "checksum": "검산 샘플",
+        "pk_range_checksum": "PK 구간 체크섬",
     }.get(validation, validation)
 
 

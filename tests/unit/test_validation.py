@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from dataclasses import replace
 from decimal import Decimal
@@ -5,7 +6,9 @@ from pathlib import Path
 
 from db_migrator.config.models import VerificationConfig
 from db_migrator.core.validation import (
+    ChecksumMethod,
     NormalizationProfile,
+    PrimaryKeyRangeBatch,
     ValidationStatus,
     checksum_rows,
     normalize_value,
@@ -34,6 +37,46 @@ class FakeValidationReader:
     ) -> tuple[dict, ...]:
         self.sample_calls.append((side, table_schema.ref.name, position))
         return self.samples[(side, table_schema.ref.name)][:sample_size]
+
+
+def test_pk_range_checksum_checks_middle_ranges_and_treats_null_as_a_value() -> None:
+    users = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json")).tables[0]
+
+    class RangeReader(FakeValidationReader):
+        def read_pk_ranges(self, table_schema: TableSchema, batch_size: int) -> Iterator[PrimaryKeyRangeBatch]:
+            assert batch_size == 2
+            first = ({"id": 1}, {"id": 2})
+            yield PrimaryKeyRangeBatch(table_schema, first, tuple(reversed(first)))
+            yield PrimaryKeyRangeBatch(table_schema, ({"id": 3, "email": None},), ({"id": 3, "email": "<NULL>"},))
+            last = ({"id": 4}, {"id": 5})
+            yield PrimaryKeyRangeBatch(table_schema, last, last)
+
+    reader = RangeReader(counts={("source", "users"): 5, ("target", "users"): 5}, samples={})
+    report = validate_tables(
+        job_id="job-1", tables=(users,), reader=reader,
+        verification=VerificationConfig(pk_range_checksum=True), range_batch_size=2,
+    )
+
+    assert reader.sample_calls == []
+    assert report.status == ValidationStatus.MISMATCHED
+    checksum = report.tables[0].checksum
+    assert checksum.method == ChecksumMethod.PK_RANGE
+    assert checksum.pk_range is not None
+    assert checksum.pk_range.checked_ranges == 3 and checksum.pk_range.mismatched_ranges == 1
+    assert checksum.pk_range.first_mismatched_range == ("id=3", "id=3")
+
+
+def test_requested_pk_range_checksum_fails_without_a_primary_key() -> None:
+    users = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json")).tables[0]
+    reader = FakeValidationReader(counts={}, samples={})
+    report = validate_tables(
+        job_id="job-1", tables=(replace(users, primary_key=None),), reader=reader,
+        verification=VerificationConfig(row_count=False, pk_range_checksum=True),
+    )
+
+    assert report.status == ValidationStatus.FAILED
+    assert report.tables[0].checksum.message == "PK range checksum requires a source primary key."
+    assert reader.sample_calls == []
 
 
 def test_validate_tables_separates_row_count_and_checksum_mismatch() -> None:
@@ -167,6 +210,60 @@ def test_validate_tables_normalizes_boolean_tinyint_values() -> None:
     assert result.status == ValidationStatus.MATCHED
     assert result.checksum.differences == ()
     assert [sample.row_identity for sample in result.checksum.matched_samples] == ["id=1", "id=2"]
+
+
+def test_validate_tables_normalizes_bit_bytes_as_boolean_values() -> None:
+    table = TableSchema(
+        ref=TableRef(schema="public", name="feature_flags"),
+        columns=(
+            ColumnSchema(
+                name="id",
+                source_type="integer",
+                common_type=CommonType(kind=CommonTypeKind.INTEGER, policy=TypePolicy.AUTO_CONVERT),
+                nullable=False,
+                default=None,
+                is_generated=False,
+                generation_expression=None,
+                ordinal_position=1,
+            ),
+            ColumnSchema(
+                name="enabled",
+                source_type="bit(1)",
+                common_type=CommonType(kind=CommonTypeKind.BOOLEAN, policy=TypePolicy.AUTO_CONVERT),
+                nullable=False,
+                default=None,
+                is_generated=False,
+                generation_expression=None,
+                ordinal_position=2,
+            ),
+        ),
+        primary_key=PrimaryKey(columns=("id",)),
+    )
+    reader = FakeValidationReader(
+        counts={
+            ("source", "feature_flags"): 3,
+            ("target", "feature_flags"): 3,
+        },
+        samples={
+            ("source", "feature_flags"): (
+                {"id": 1, "enabled": b"\x00"},
+                {"id": 2, "enabled": memoryview(b"\x01")},
+                {"id": 3, "enabled": bytearray(b"\x00")},
+            ),
+            ("target", "feature_flags"): (
+                {"id": 1, "enabled": False},
+                {"id": 2, "enabled": True},
+                {"id": 3, "enabled": 0},
+            ),
+        },
+    )
+
+    report = validate_tables(job_id="job-1", tables=(table,), reader=reader, verification=VerificationConfig())
+
+    result = report.tables[0]
+    assert result.status == ValidationStatus.MATCHED
+    assert result.checksum.differences == ()
+    assert [sample.row_identity for sample in result.checksum.matched_samples] == ["id=1", "id=2", "id=3"]
 
 
 def test_validate_tables_matches_primary_key_rows_even_when_sample_order_differs() -> None:

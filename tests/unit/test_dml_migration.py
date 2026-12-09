@@ -2,9 +2,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from queue import Queue
 
+import pytest
+
 from db_migrator.config.models import ExistingTablePolicy, MigrationConfig
 from db_migrator.core.checkpoint import CheckpointStore
-from db_migrator.core.dml_migration import migrate_tables
+from db_migrator.core.dml_migration import build_resume_plan, build_retry_failed_plan, migrate_tables
 from db_migrator.core.events import EventType, MigrationEvent, QueueEventPublisher
 from db_migrator.schema.column_plan import build_column_plan
 from db_migrator.schema.common_types import CommonTypeKind
@@ -94,6 +96,9 @@ class FakeTargetWriter:
 
     def commit(self) -> None:
         self.commit_count += 1
+
+    def rollback(self) -> None:
+        return None
 
     def count_rows(self, table: TableRef) -> int:
         return self.existing_rows.get(table.name, 0)
@@ -499,6 +504,41 @@ def test_sync_policy_writes_zero_changed_rows_when_source_and_target_match(tmp_p
     assert target.upserted_batches == []
     assert result.tables[0].changed_rows == 0
     assert '"changed_rows": 0' in report_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_sync_recovery_tracks_all_source_keys_before_deleting(tmp_path: Path, retry_failed: bool) -> None:
+    snapshot = load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json"))
+    table = next(table for table in snapshot.tables if table.ref.name == "users")
+    store = CheckpointStore(tmp_path / "checkpoint.sqlite")
+    start = ReadCursor.keyset_cursor(key_columns=("id",), last_key_values=(1,), offset=1)
+    end = ReadCursor.keyset_cursor(key_columns=("id",), last_key_values=(2,), offset=2)
+    failed = RowBatch(
+        table=table.ref, rows=({"id": 2},), batch_number=2, start_offset=1, next_cursor=end, start_cursor=start,
+    )
+    store.save_batch_failure("job-1", failed, "forced failure")
+    plan = build_retry_failed_plan("job-1", store) if retry_failed else build_resume_plan("job-1", (table,), store)
+    assert plan.table_cursors[table.ref] == start
+    source = FakeSourceReader({"users": [{"id": 1}, {"id": 2}, {"id": 3}]})
+    target = FakeTargetWriter(rows_by_key={"users": {(1,): {"id": 1}}})
+
+    result = migrate_tables(
+        job_id="job-1",
+        tables=(table,),
+        source=source,
+        target=target,
+        checkpoint_store=store,
+        event_publisher=QueueEventPublisher(Queue()),
+        migration_config=MigrationConfig(batch_size=1, commit_interval=1, existing_table_policy=ExistingTablePolicy.SYNC),
+        resume_plan=plan,
+    )
+
+    assert source.start_cursors == [ReadCursor.keyset_cursor(key_columns=("id",))]
+    assert target.sync_keys == [
+        ("users", ("begin", ("id",))), ("users", (1,)), ("users", (2,)), ("users", (3,)), ("users", ("end",)),
+    ]
+    assert target.deleted_sync_tables == ["users"]
+    assert result.tables[0].status == "completed"
 
 
 def test_sync_policy_requires_primary_or_unique_key(tmp_path) -> None:

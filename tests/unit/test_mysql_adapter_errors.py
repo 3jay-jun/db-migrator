@@ -73,12 +73,16 @@ class CountCursor:
 class CountConnection:
     def __init__(self) -> None:
         self.closed = False
+        self.commits = 0
 
     def cursor(self) -> CountCursor:
         return CountCursor()
 
     def close(self) -> None:
         self.closed = True
+
+    def commit(self) -> None:
+        self.commits += 1
 
 
 def _account_table() -> TableSchema:
@@ -155,3 +159,23 @@ def test_mysql_target_validation_queries_reuse_connection() -> None:
     assert adapter.count_rows(table) == 7
     assert adapter.count_rows(table) == 7
     assert attempts["count"] == 1
+
+
+def test_mysql_target_ddl_queries_reuse_connection() -> None:
+    adapter = MySqlTargetAdapter(TargetConfig(database="hd_bb", password="secret"))
+    attempts = {"count": 0}
+    connection = CountConnection()
+
+    def connect() -> CountConnection:
+        attempts["count"] += 1
+        return connection
+
+    adapter._connect = connect
+
+    adapter.execute_ddl("CREATE TABLE `one` (`id` int)")
+    adapter.execute_ddl("CREATE TABLE `two` (`id` int)")
+    adapter.close()
+
+    assert attempts["count"] == 1
+    assert connection.commits == 2
+    assert connection.closed is True

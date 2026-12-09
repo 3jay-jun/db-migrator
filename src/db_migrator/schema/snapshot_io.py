@@ -9,6 +9,7 @@ from db_migrator.schema.common_types import CommonType, CommonTypeKind, SchemaWa
 from db_migrator.schema.models import (
     ColumnSchema,
     ForeignKeySchema,
+    ReferentialAction,
     IndexSchema,
     PrimaryKey,
     SchemaObjectKind,
@@ -147,6 +148,11 @@ def _parse_foreign_key(raw_fk: Any, schema: str, table_name: str, snapshot_path:
         raise SchemaSnapshotLoadError(f"foreign key columns must be a string array: {schema}.{table_name}")
     if not isinstance(referenced_columns, list) or not all(isinstance(column, str) for column in referenced_columns):
         raise SchemaSnapshotLoadError(f"foreign key referenced_columns must be a string array: {schema}.{table_name}")
+    try:
+        on_delete = ReferentialAction(raw_fk.get("on_delete", ReferentialAction.NO_ACTION))
+        on_update = ReferentialAction(raw_fk.get("on_update", ReferentialAction.NO_ACTION))
+    except (TypeError, ValueError) as exc:
+        raise SchemaSnapshotLoadError(f"Invalid foreign key action: {schema}.{table_name}") from exc
     return ForeignKeySchema(
         name=_required_string(raw_fk, "name", snapshot_path),
         columns=tuple(columns),
@@ -155,6 +161,8 @@ def _parse_foreign_key(raw_fk: Any, schema: str, table_name: str, snapshot_path:
             name=_required_string(referenced, "name", snapshot_path),
         ),
         referenced_columns=tuple(referenced_columns),
+        on_delete=on_delete,
+        on_update=on_update,
     )
 
 

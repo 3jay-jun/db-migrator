@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from dataclasses import replace
 from datetime import datetime
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -12,7 +13,7 @@ import yaml
 
 from db_migrator.application import ColumnSelection, CommandResult, MigrationApplicationService, TableSelection
 from db_migrator.application.events import event_to_view
-from db_migrator.application.safety import evaluate_dry_run_gate
+from db_migrator.application.safety import DryRunApproval, DryRunScope, evaluate_dry_run_gate
 from db_migrator.config.loader import ConfigLoadError, load_config
 from db_migrator.config.models import (
     AppConfig,
@@ -27,19 +28,24 @@ from db_migrator.config.models import (
     TableRunConfig,
 )
 from db_migrator.connection import SshConnectionTester, TunnelError
-from db_migrator.core.events import EventPublisher, FileEventPublisher, MigrationEvent
+from db_migrator.core.cancellation import CancellationToken
+from db_migrator.core.checkpoint import CheckpointStore
+from db_migrator.core.events import EventLevel, EventType, FileEventPublisher, MigrationEvent
 from db_migrator.gui.styles import jigration_stylesheet
 from db_migrator.gui.state import GuiPathState, GuiStateStore
-from db_migrator.schema.common_types import CommonTypeKind
+from db_migrator.reports.output import ReportRun, ReportWriteError
 from db_migrator.schema.dialect import qualified_table_name, quote_identifier
-from db_migrator.schema.type_mapping import common_type_to_mysql, common_type_to_postgres, mysql_type_to_common, postgres_type_to_common
+from db_migrator.schema.models import SchemaSnapshot, TableRef
+from db_migrator.schema.snapshot_io import SchemaSnapshotLoadError, load_schema_snapshot_from_json
+from db_migrator.schema.table_mapping import TableMappingResolver, table_key, watermark_for_table
+from db_migrator.schema.type_mapping import common_type_to_mysql, common_type_to_postgres, parse_target_type_override
 
 
 def main() -> None:
     try:
         from PySide6.QtWidgets import QApplication
     except ImportError as exc:
-        raise SystemExit("PySide6 is not installed. Install the GUI extra before running jigration-gui.") from exc
+        raise SystemExit(f"Could not load PySide6. Check the GUI dependencies. {exc}") from exc
 
     app = QApplication(sys.argv)
     app.setStyleSheet(jigration_stylesheet())
@@ -53,9 +59,44 @@ def main() -> None:
     raise SystemExit(app.exec())
 
 
+def _cancelled_result(command: str) -> CommandResult:
+    return CommandResult(command=command, success=False, status="cancelled", message="작업이 취소되었습니다.")
+
+
+def _run_logged_phase(
+    publisher: WorkerEventPublisher,
+    *,
+    job_id: str,
+    phase: str,
+    command: Callable[[], CommandResult],
+) -> CommandResult:
+    publisher.cancellation.check()
+    publisher.publish(
+        MigrationEvent(
+            job_id=job_id,
+            level=EventLevel.INFO,
+            type=EventType.PHASE_STARTED,
+            message=f"{phase} phase started.",
+            payload={"phase": phase},
+        )
+    )
+    result = command()
+    phase_status = "cancelled" if result.status == "cancelled" else "completed" if result.success else "failed"
+    publisher.publish(
+        MigrationEvent(
+            job_id=job_id,
+            level=EventLevel.WARNING if phase_status == "cancelled" else EventLevel.INFO if result.success else EventLevel.ERROR,
+            type=EventType.PHASE_COMPLETED,
+            message=f"{phase} phase {phase_status}: {result.message}",
+            payload={"phase": phase, "success": result.success},
+        )
+    )
+    return result
+
+
 try:
-    from PySide6.QtCore import QObject, QThread, QUrl, Qt, Signal, Slot
-    from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon
+    from PySide6.QtCore import QIODevice, QObject, QSaveFile, QSignalBlocker, QThread, QUrl, Qt, Signal, Slot
+    from PySide6.QtGui import QBrush, QCloseEvent, QColor, QDesktopServices, QIcon, QShowEvent
     from PySide6.QtWidgets import (
         QCheckBox,
         QComboBox,
@@ -64,6 +105,7 @@ try:
         QDialog,
         QDialogButtonBox,
         QFileDialog,
+        QFrame,
         QFormLayout,
         QGridLayout,
         QGroupBox,
@@ -77,6 +119,7 @@ try:
         QPushButton,
         QSpinBox,
         QPlainTextEdit,
+        QScrollArea,
         QTabWidget,
         QTableWidget,
         QTableWidgetItem,
@@ -105,6 +148,7 @@ if Signal is not None:
     TABLE_COMMENT_ROLE = TABLE_ID_ROLE + 12
     COLUMN_MAPPINGS_ROLE = TABLE_ID_ROLE + 13
     TYPE_OVERRIDES_ROLE = TABLE_ID_ROLE + 14
+    TABLE_REF_ROLE = TABLE_ID_ROLE + 15
     GUI_EXISTING_TABLE_POLICIES = (
         ExistingTablePolicy.SKIP,
         ExistingTablePolicy.APPEND,
@@ -122,18 +166,17 @@ if Signal is not None:
         MigrationMode.DDL_ONLY: "테이블 이관",
         MigrationMode.MANUAL_DDL: "수동 이관(DDL)",
         MigrationMode.MANUAL: "수동 이관(DDL + DML)",
+        MigrationMode.INCREMENTAL: "증분 이관",
     }
     GUI_MIGRATION_MODES_BY_LABEL = {label: mode for mode, label in GUI_MIGRATION_MODE_LABELS.items()}
 
     class WorkerEventPublisher:
-        def __init__(self, emit_event: Callable[[MigrationEvent], None]) -> None:
+        def __init__(self, emit_event: Callable[[MigrationEvent], None], cancellation: CancellationToken) -> None:
             self._emit_event = emit_event
             self._file_events = FileEventPublisher()
-            self.cancel_requested = False
+            self.cancellation = cancellation
 
         def publish(self, event: MigrationEvent) -> None:
-            if self.cancel_requested:
-                raise KeyboardInterrupt("Operation cancelled by user.")
             self._file_events.publish(event)
             self._emit_event(event)
 
@@ -142,23 +185,22 @@ if Signal is not None:
         event_published = Signal(object)
         completed = Signal(object)
 
-        def __init__(self, label: str, command: Callable[[EventPublisher], CommandResult]) -> None:
+        def __init__(self, label: str, command: Callable[[WorkerEventPublisher], CommandResult]) -> None:
             super().__init__()
             self._label = label
             self._command = command
-            self._publisher: WorkerEventPublisher | None = None
+            self._cancellation = CancellationToken()
 
         def cancel(self) -> None:
-            if self._publisher is not None:
-                self._publisher.cancel_requested = True
+            self._cancellation.request()
 
         @Slot()
         def run(self) -> None:
             try:
-                self._publisher = WorkerEventPublisher(self.event_published.emit)
-                result = self._command(self._publisher)
+                self._cancellation.check()
+                result = self._command(WorkerEventPublisher(self.event_published.emit, self._cancellation))
             except KeyboardInterrupt:
-                result = CommandResult(command=self._label, success=False, message="작업이 취소되었습니다.")
+                result = _cancelled_result(self._label)
             except Exception as exc:
                 result = CommandResult(command=self._label, success=False, message=f"작업 실행 중 오류가 발생했습니다: {exc}")
             self.completed.emit(result)
@@ -171,13 +213,18 @@ if Signal is not None:
             self._thread: QThread | None = None
             self._worker: CommandWorker | None = None
             self._running_label: str | None = None
+            self._on_worker_finished: Callable[[CommandResult], None] | None = None
+            self._worker_result: CommandResult | None = None
             self._cancel_requested = False
+            self._close_after_work = False
+            self._close_prompt_open = False
             self._manual_apply_foreign_keys = False
+            self._last_non_incremental_mode = MigrationMode.DDL_AND_DML
             self._syncing_foreign_key_option = False
             self._source_tunnel_config = SshTunnelConfig()
             self._target_tunnel_config = SshTunnelConfig()
             self._state_store: GuiStateStore | None = self._create_state_store()
-            self._last_dry_run_report: Path | None = None
+            self._dry_run_approval: DryRunApproval | None = None
             self._last_report_html: Path | None = None
             self._last_dry_run_tables: dict[str, dict] = {}
             self._target_table_options: tuple[TableSelection, ...] = ()
@@ -211,8 +258,15 @@ if Signal is not None:
             top_bar.addWidget(self.config_label, stretch=1)
             settings_button = QPushButton("설정")
             settings_button.clicked.connect(self._open_settings)
+            self._buttons.append(settings_button)
             top_bar.addWidget(settings_button)
             layout.addLayout(top_bar)
+
+            workspace = QWidget()
+            workspace.setObjectName("workspace")
+            workspace_layout = QVBoxLayout(workspace)
+            workspace_layout.setContentsMargins(0, 0, 0, 0)
+            workspace_layout.setSpacing(14)
 
             db_grid = QGridLayout()
             db_grid.setContentsMargins(0, 0, 0, 0)
@@ -220,7 +274,7 @@ if Signal is not None:
             db_grid.setVerticalSpacing(14)
             db_grid.addWidget(self._source_group(), 0, 0)
             db_grid.addWidget(self._target_group(), 0, 1)
-            layout.addLayout(db_grid)
+            workspace_layout.addLayout(db_grid)
 
             body = QGridLayout()
             body.setContentsMargins(0, 0, 0, 0)
@@ -228,7 +282,14 @@ if Signal is not None:
             body.setVerticalSpacing(14)
             body.addWidget(self._table_group(), 0, 0)
             body.addWidget(self._options_group(), 0, 1)
-            layout.addLayout(body, stretch=1)
+            workspace_layout.addLayout(body, stretch=1)
+
+            workspace_scroll = QScrollArea()
+            workspace_scroll.setObjectName("workspaceScroll")
+            workspace_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            workspace_scroll.setWidgetResizable(True)
+            workspace_scroll.setWidget(workspace)
+            layout.addWidget(workspace_scroll, stretch=1)
 
             actions = QHBoxLayout()
             actions.setContentsMargins(0, 0, 0, 0)
@@ -244,7 +305,9 @@ if Signal is not None:
             self._buttons.append(self.review_button)
             self._table_actions.append(self.review_button)
             actions.addWidget(self.review_button)
-            actions.addStretch(1)
+            self.status = QLabel("준비됨")
+            self.status.setObjectName("operationStatus")
+            actions.addWidget(self.status, stretch=1)
             self.cancel_button = QPushButton("취소")
             self.cancel_button.setObjectName("dangerButton")
             self.cancel_button.setFixedWidth(64)
@@ -264,19 +327,16 @@ if Signal is not None:
             recovery_actions = QHBoxLayout(self.recovery_group)
             recovery_actions.setContentsMargins(0, 0, 0, 0)
             recovery_actions.setSpacing(8)
-            resume_button = QPushButton("이어서 실행")
-            resume_button.clicked.connect(self._run_resume)
-            retry_button = QPushButton("실패 테이블 재시도")
-            retry_button.clicked.connect(self._run_retry_failed)
-            recovery_actions.addWidget(resume_button)
-            recovery_actions.addWidget(retry_button)
-            self._buttons.extend([resume_button, retry_button])
-            self._table_actions.extend([resume_button, retry_button])
+            self.resume_button = QPushButton("이어서 실행")
+            self.resume_button.clicked.connect(self._run_resume)
+            self.retry_button = QPushButton("실패 테이블 재시도")
+            self.retry_button.clicked.connect(self._run_retry_failed)
+            recovery_actions.addWidget(self.resume_button)
+            recovery_actions.addWidget(self.retry_button)
+            self._buttons.extend([self.resume_button, self.retry_button])
             self.recovery_group.setVisible(False)
             layout.addWidget(self.recovery_group)
 
-            self.status = QLabel()
-            self.status.setVisible(False)
             log_panel = QGroupBox()
             log_panel.setObjectName("contentPanel")
             log_layout = QVBoxLayout(log_panel)
@@ -295,11 +355,28 @@ if Signal is not None:
             log_layout.addLayout(log_header)
             self.log = QPlainTextEdit()
             self.log.setReadOnly(True)
-            self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
             self.log.setFixedHeight(150)
             log_layout.addWidget(self.log)
             layout.addWidget(log_panel)
             self.setCentralWidget(root)
+
+        def showEvent(self, event: QShowEvent) -> None:
+            super().showEvent(event)
+            if self.isMaximized() or self.isFullScreen():
+                return
+            screen = self.screen().availableGeometry()
+            frame = self.frameGeometry()
+            if screen.contains(frame):
+                return
+            self.resize(
+                min(self.width(), screen.width() - (frame.width() - self.width())),
+                min(self.height(), screen.height() - (frame.height() - self.height())),
+            )
+            frame = self.frameGeometry()
+            self.move(
+                max(screen.left(), min(frame.left(), screen.right() - frame.width() + 1)),
+                max(screen.top(), min(frame.top(), screen.bottom() - frame.height() + 1)),
+            )
 
         def _source_group(self) -> QGroupBox:
             group = QGroupBox("원본 DB")
@@ -369,7 +446,7 @@ if Signal is not None:
         def _table_group(self) -> QGroupBox:
             group = QGroupBox()
             group.setObjectName("contentPanel")
-            group.setMinimumHeight(440)
+            group.setMinimumHeight(400)
             layout = QVBoxLayout(group)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(10)
@@ -382,6 +459,7 @@ if Signal is not None:
             header.addStretch(1)
             select_all = QPushButton("전체 선택")
             select_all.setObjectName("textButton")
+            select_all.setToolTip("목록에 표시된 테이블만 이관 대상으로 선택합니다.")
             select_none = QPushButton("전체 해제")
             select_none.setObjectName("mutedTextButton")
             select_all.clicked.connect(lambda: self._set_all_tables(True))
@@ -462,7 +540,7 @@ if Signal is not None:
         def _options_group(self) -> QGroupBox:
             group = QGroupBox()
             group.setObjectName("contentPanel")
-            group.setMinimumHeight(440)
+            group.setMinimumHeight(400)
             layout = QVBoxLayout(group)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(12)
@@ -474,7 +552,6 @@ if Signal is not None:
             self.existing_table_policy = _policy_combo()
             self.apply_foreign_keys = QCheckBox("데이터 이관 후 외래키 적용")
             self.apply_foreign_keys.setObjectName("switchOption")
-            self.migration_mode.currentTextChanged.connect(self._sync_foreign_key_option)
             self.apply_foreign_keys.toggled.connect(self._remember_manual_foreign_key_option)
             self.batch_size = _spin(1, 10_000_000)
             self.commit_interval = _spin(1, 10_000_000)
@@ -488,6 +565,9 @@ if Signal is not None:
             self.auto_validate.setChecked(True)
             self.incremental_enabled = QCheckBox("증분 이관 사용")
             self.incremental_enabled.setObjectName("switchOption")
+            self.incremental_enabled.setToolTip("이미 생성된 대상 테이블에 워터마크 범위의 변경분을 반영합니다.")
+            self.incremental_enabled.toggled.connect(self._select_incremental_mode)
+            self.migration_mode.currentTextChanged.connect(self._sync_migration_mode)
             layout.addWidget(_field_column("실행 방식", self.migration_mode))
             layout.addWidget(_field_column("기존 테이블 처리", self.existing_table_policy))
             layout.addSpacing(4)
@@ -539,6 +619,7 @@ if Signal is not None:
             if path:
                 self.checkpoint_path.setText(path)
                 self._save_gui_path_state()
+                self._refresh_recovery_actions()
 
         def _test_source(self) -> None:
             if self._save_form_to_config():
@@ -557,23 +638,43 @@ if Signal is not None:
             if not self._save_form_to_config():
                 return
             config, schema_file, _, _, _ = self._command_context()
-            self._run("테이블 불러오기", lambda _publisher: self._run_preflight_then(lambda: self._service.run_scan_tables(config=config, schema_file=schema_file)))
+            self._run("테이블 불러오기", lambda publisher: self._run_preflight_then(publisher, lambda: self._service.run_scan_tables(config=config, schema_file=schema_file)))
 
         def _run_dry_run(self) -> None:
             if not self._save_form_to_config() or not self._ensure_tables_selected():
                 return
-            config, schema_file, output_dir, _, selected_tables = self._command_context()
-            self._run(
-                "검토 실행",
-                lambda _publisher: self._run_preflight_then(
+            self._invalidate_dry_run()
+            context = self._review_command_context(incremental=self._selected_migration_mode() is MigrationMode.INCREMENTAL)
+            if context is None:
+                return
+            config, snapshot, output_dir, _, selected_tables = context
+            scope = DryRunScope.capture(config, selected_tables, snapshot)
+
+            def review(publisher: WorkerEventPublisher) -> CommandResult:
+                result = self._run_preflight_then(
+                    publisher,
                     lambda: self._service.run_dry_run(
                         config=config,
-                        schema_file=schema_file,
+                        schema_file=snapshot,
                         output_dir=output_dir,
                         selected_tables=selected_tables,
-                    )
-                ),
-            )
+                        cancellation=publisher.cancellation,
+                    ),
+                )
+                try:
+                    publisher.cancellation.check()
+                except KeyboardInterrupt:
+                    # Keep the run handle so completion can discard files saved before the cancellation.
+                    return replace(_cancelled_result(result.command), details=result.details)
+                if not result.success or result.report_html is None or result.details.get("blocking_reasons"):
+                    return result
+                try:
+                    approval = DryRunApproval.capture(scope, result.report_html)
+                except OSError:
+                    return replace(result, success=False, message="검토 리포트를 읽을 수 없습니다. 출력 경로를 확인한 뒤 다시 검토하세요.")
+                return replace(result, details={**result.details, "approval": approval})
+
+            self._run("검토 실행", review)
 
         def _show_manual_ddl(self) -> None:
             if not self._save_form_to_config() or not self._ensure_tables_selected():
@@ -581,7 +682,8 @@ if Signal is not None:
             config, schema_file, output_dir, _, selected_tables = self._command_context()
             self._run(
                 "수동 DDL 생성",
-                lambda _publisher: self._run_preflight_then(
+                lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._service.run_generate_manual_ddl(
                         config=config,
                         schema_file=schema_file,
@@ -592,32 +694,43 @@ if Signal is not None:
             )
 
         def _run_migration_from_mode(self) -> None:
-            mode = self.migration_mode.currentText()
-            if mode == "기본 이관":
+            mode = self._selected_migration_mode()
+            if mode is MigrationMode.INCREMENTAL:
+                self._run_incremental()
+            elif mode is MigrationMode.DDL_AND_DML:
                 self._run_full_selected_migration()
-            elif mode == "테이블 이관":
+            elif mode is MigrationMode.DDL_ONLY:
                 self._run_apply_ddl()
-            elif mode == "수동 이관(DDL)":
+            elif mode is MigrationMode.MANUAL_DDL:
                 self._show_manual_ddl()
-            elif mode == "수동 이관(DDL + DML)":
+            elif mode is MigrationMode.MANUAL:
                 self._run_manual_migration()
 
         def _run_apply_ddl(self) -> None:
-            if not self._save_form_to_config() or not self._confirm_write_operation("테이블 이관"):
+            prepared = self._prepare_write("테이블 이관")
+            if prepared is None:
                 return
-            config, schema_file, output_dir, _, selected_tables = self._command_context()
-            dry_run_report = self._last_dry_run_report
+            config, schema_file, output_dir, _, selected_tables, dry_run_report = prepared
             self._run(
                 "테이블 이관",
-                lambda _publisher: self._run_preflight_then(
-                    lambda: self._service.run_apply_ddl(
-                        config=config,
-                        schema_file=schema_file,
-                        output_file=output_dir / "ddl-execution.json",
-                        dry_run_report_path=dry_run_report,
-                        selected_tables=selected_tables,
+                lambda publisher: self._run_preflight_then(
+                    publisher,
+                    lambda: _run_logged_phase(
+                        publisher,
+                        job_id=config.job.name,
+                        phase="DDL preparation and execution",
+                        command=lambda: self._service.run_apply_ddl(
+                            config=config,
+                            schema_file=schema_file,
+                            output_file=output_dir / "ddl-execution.json",
+                            dry_run_report_path=dry_run_report,
+                            selected_tables=selected_tables,
+                            event_publisher=publisher,
+                            cancellation=publisher.cancellation,
+                        ),
                     )
                 ),
+                refresh_target=config,
             )
 
         def _run_manual_migration(self) -> None:
@@ -626,7 +739,8 @@ if Signal is not None:
             config, schema_file, output_dir, _, selected_tables = self._command_context()
             self._run(
                 "수동 이관(DDL + DML)",
-                lambda _publisher: self._run_preflight_then(
+                lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._service.run_generate_manual_migration(
                         config=config,
                         schema_file=schema_file,
@@ -637,34 +751,39 @@ if Signal is not None:
             )
 
         def _run_migrate_data(self) -> None:
-            if not self._save_form_to_config() or not self._confirm_write_operation("데이터 이관"):
+            prepared = self._prepare_write("데이터 이관")
+            if prepared is None:
                 return
-            config, schema_file, output_dir, checkpoint_db, selected_tables = self._command_context()
+            config, schema_file, output_dir, checkpoint_db, selected_tables, dry_run_report = prepared
             auto_validate = self.auto_validate.isChecked()
             self._run(
                 "데이터 이관",
                 lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._run_data_sequence(
                         publisher,
                         config=config,
                         schema_file=schema_file,
                         output_dir=output_dir,
                         checkpoint_db=checkpoint_db,
+                        dry_run_report=dry_run_report,
                         selected_tables=selected_tables,
                         auto_validate=auto_validate,
                     )
                 ),
+                refresh_target=config,
             )
 
         def _run_full_selected_migration(self) -> None:
-            if not self._save_form_to_config() or not self._confirm_write_operation("기본 이관"):
+            prepared = self._prepare_write("기본 이관")
+            if prepared is None:
                 return
-            config, schema_file, output_dir, checkpoint_db, selected_tables = self._command_context()
-            dry_run_report = self._last_dry_run_report
+            config, schema_file, output_dir, checkpoint_db, selected_tables, dry_run_report = prepared
             auto_validate = self.auto_validate.isChecked()
             self._run(
                 "기본 이관",
                 lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._run_full_sequence(
                         publisher,
                         config=config,
@@ -676,40 +795,51 @@ if Signal is not None:
                         auto_validate=auto_validate,
                     )
                 ),
+                refresh_target=config,
             )
 
         def _run_resume(self) -> None:
-            if not self._save_form_to_config() or not self._confirm_write_operation("이어서 실행"):
+            prepared = self._prepare_write("이어서 실행", recovery=True)
+            if prepared is None:
                 return
-            config, schema_file, _, checkpoint_db, selected_tables = self._command_context()
+            config, schema_file, _, checkpoint_db, selected_tables, dry_run_report = prepared
             self._run(
                 "이어서 실행",
                 lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._service.run_resume(
                         config=config,
                         schema_file=schema_file,
                         checkpoint_db=checkpoint_db,
                         event_publisher=publisher,
+                        cancellation=publisher.cancellation,
                         selected_tables=selected_tables,
+                        dry_run_report_path=dry_run_report,
                     )
                 ),
+                refresh_target=config,
             )
 
         def _run_retry_failed(self) -> None:
-            if not self._save_form_to_config() or not self._confirm_write_operation("실패 테이블 재시도"):
+            prepared = self._prepare_write("실패 테이블 재시도", recovery=True, failed_only=True)
+            if prepared is None:
                 return
-            config, schema_file, _, checkpoint_db, selected_tables = self._command_context()
+            config, schema_file, _, checkpoint_db, selected_tables, dry_run_report = prepared
             self._run(
                 "실패 테이블 재시도",
                 lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._service.run_retry_failed(
                         config=config,
                         schema_file=schema_file,
                         checkpoint_db=checkpoint_db,
                         event_publisher=publisher,
+                        cancellation=publisher.cancellation,
                         selected_tables=selected_tables,
+                        dry_run_report_path=dry_run_report,
                     )
                 ),
+                refresh_target=config,
             )
 
         def _run_validate(self) -> None:
@@ -718,7 +848,8 @@ if Signal is not None:
             config, schema_file, output_dir, _, selected_tables = self._command_context()
             self._run(
                 "검증 실행",
-                lambda _publisher: self._run_preflight_then(
+                lambda publisher: self._run_preflight_then(
+                    publisher,
                     lambda: self._service.run_validate(
                         config=config,
                         schema_file=schema_file,
@@ -729,122 +860,162 @@ if Signal is not None:
             )
 
         def _run_incremental(self) -> None:
-            if not self._save_form_to_config() or not self._warn_incremental_skips() or not self._confirm_write_operation("증분 이관"):
+            prepared = self._prepare_write("증분 이관", incremental=True)
+            if prepared is None:
                 return
-            config, schema_file, output_dir, _, selected_tables = self._command_context()
-            auto_validate = self.auto_validate.isChecked()
+            config, schema_file, output_dir, _, selected_tables, _ = prepared
             self._run(
                 "증분 이관",
-                lambda _publisher: self._run_preflight_then(
-                    lambda: self._run_incremental_sequence(
+                lambda publisher: self._run_preflight_then(
+                    publisher,
+                    lambda: self._service.run_incremental(
                         config=config,
                         schema_file=schema_file,
                         output_dir=output_dir,
                         selected_tables=selected_tables,
-                        auto_validate=auto_validate,
+                        cancellation=publisher.cancellation,
                     )
                 ),
+                refresh_target=config,
             )
 
-        def _run_preflight_then(self, command: Callable[[], CommandResult]) -> CommandResult:
+        def _run_preflight_then(self, publisher: WorkerEventPublisher, command: Callable[[], CommandResult]) -> CommandResult:
             doctor_result = self._service.run_doctor(Path.cwd())
             if not doctor_result.success:
                 return doctor_result
+            publisher.cancellation.check()
             return command()
 
         def _run_full_sequence(
             self,
-            publisher: EventPublisher,
+            publisher: WorkerEventPublisher,
             *,
-            config: Path,
-            schema_file: Path | None,
+            config: AppConfig,
+            schema_file: SchemaSnapshot | None,
             output_dir: Path,
             checkpoint_db: Path,
             dry_run_report: Path | None,
             selected_tables: set[str] | None,
             auto_validate: bool,
         ) -> CommandResult:
-            ddl_result = self._service.run_apply_ddl(
-                config=config,
-                schema_file=schema_file,
-                output_file=output_dir / "ddl-execution.json",
-                dry_run_report_path=dry_run_report,
-                selected_tables=selected_tables,
+            job_id = config.job.name
+            ddl_result = _run_logged_phase(
+                publisher,
+                job_id=job_id,
+                phase="DDL preparation and execution",
+                command=lambda: self._service.run_apply_ddl(
+                    config=config,
+                    schema_file=schema_file,
+                    output_file=output_dir / "ddl-execution.json",
+                    dry_run_report_path=dry_run_report,
+                    selected_tables=selected_tables,
+                    event_publisher=publisher,
+                    cancellation=publisher.cancellation,
+                ),
             )
             if not ddl_result.success:
                 return ddl_result
-            pre_index_result = self._service.run_apply_indexes(
-                config=config,
-                schema_file=schema_file,
-                output_file=output_dir / "index-execution-pre-data.json",
-                phase=IndexApplyTiming.PRE_DATA,
-                selected_tables=selected_tables,
+            pre_index_result = _run_logged_phase(
+                publisher,
+                job_id=job_id,
+                phase="pre-data indexes",
+                command=lambda: self._service.run_apply_indexes(
+                    config=config,
+                    schema_file=schema_file,
+                    output_file=output_dir / "index-execution-pre-data.json",
+                    phase=IndexApplyTiming.PRE_DATA,
+                    selected_tables=selected_tables,
+                ),
             )
             if not pre_index_result.success:
                 return pre_index_result
-            data_result = self._service.run_migrate_data(
-                config=config,
-                schema_file=schema_file,
-                checkpoint_db=checkpoint_db,
-                event_publisher=publisher,
-                selected_tables=selected_tables,
-                output_dir=output_dir,
+            data_result = _run_logged_phase(
+                publisher,
+                job_id=job_id,
+                phase="data migration",
+                command=lambda: self._service.run_migrate_data(
+                    config=config,
+                    schema_file=schema_file,
+                    checkpoint_db=checkpoint_db,
+                    event_publisher=publisher,
+                    cancellation=publisher.cancellation,
+                    selected_tables=selected_tables,
+                    output_dir=output_dir,
+                    dry_run_report_path=dry_run_report,
+                ),
             )
             if not data_result.success:
                 return data_result
-            foreign_key_result = self._service.run_apply_foreign_keys(
-                config=config,
-                schema_file=schema_file,
-                output_file=output_dir / "foreign-key-execution.json",
-                selected_tables=selected_tables,
+            post_index_result = _run_logged_phase(
+                publisher,
+                job_id=job_id,
+                phase="post-data indexes",
+                command=lambda: self._service.run_apply_indexes(
+                    config=config,
+                    schema_file=schema_file,
+                    output_file=output_dir / "index-execution-post-data.json",
+                    phase=IndexApplyTiming.POST_DATA,
+                    selected_tables=selected_tables,
+                ),
             )
-            if not foreign_key_result.success:
-                return foreign_key_result
-            post_index_result = self._service.run_apply_indexes(
-                config=config,
-                schema_file=schema_file,
-                output_file=output_dir / "index-execution-post-data.json",
-                phase=IndexApplyTiming.POST_DATA,
-                selected_tables=selected_tables,
-            )
-            if not post_index_result.success or not auto_validate:
+            if not post_index_result.success:
                 return post_index_result
-            return self._service.run_validate(
-                config=config,
-                schema_file=schema_file,
-                output_dir=output_dir,
-                selected_tables=selected_tables,
+            foreign_key_result = _run_logged_phase(
+                publisher,
+                job_id=job_id,
+                phase="foreign keys",
+                command=lambda: self._service.run_apply_foreign_keys(
+                    config=config,
+                    schema_file=schema_file,
+                    output_file=output_dir / "foreign-key-execution.json",
+                    selected_tables=selected_tables,
+                ),
+            )
+            if not foreign_key_result.success or not auto_validate:
+                return foreign_key_result
+            return _run_logged_phase(
+                publisher,
+                job_id=job_id,
+                phase="validation",
+                command=lambda: self._service.run_validate(
+                    config=config,
+                    schema_file=schema_file,
+                    output_dir=output_dir,
+                    selected_tables=selected_tables,
+                ),
             )
 
-        def _warn_incremental_skips(self) -> bool:
-            selected = self._selected_tables() or set()
-            try:
-                config = load_config(self._config())
-            except ConfigLoadError as exc:
-                QMessageBox.warning(self, "설정 오류", str(exc))
+        def _confirm_incremental_scope(self, config: AppConfig, selected_tables: set[str]) -> bool:
+            watermarks = TableMappingResolver(config).incremental_watermarks()
+            missing = sorted(
+                str(item.data(TABLE_ID_ROLE))
+                for item in self._iter_table_items()
+                if item.data(TABLE_ID_ROLE) in selected_tables and watermark_for_table(watermarks, item.data(TABLE_REF_ROLE)) is None
+            )
+            if not selected_tables or len(missing) == len(selected_tables):
+                message = "선택한 테이블의 설정에서 증분 기준 컬럼을 지정하세요."
+                if missing:
+                    message += "\n\n" + "\n".join(missing)
+                QMessageBox.warning(self, "증분 설정 누락", message)
                 return False
-            missing = []
-            for identifier in sorted(selected):
-                source_table = identifier.rsplit(".", 1)[-1]
-                table_config = config.tables.get(identifier)
-                has_table_watermark = bool(table_config and table_config.incremental.watermark_column)
-                has_legacy_watermark = source_table in config.incremental.watermarks
-                if not has_table_watermark and not has_legacy_watermark:
-                    missing.append(identifier)
             if not missing:
                 return True
-            message = "다음 테이블은 watermark 설정이 없어 증분 이관에서 건너뜁니다.\n\n" + "\n".join(missing)
-            QMessageBox.warning(self, "증분 설정 누락", message)
-            return True
+            message = "워터마크 설정이 없는 다음 테이블을 건너뛰고 계속하시겠습니까?\n\n" + "\n".join(missing)
+            response = QMessageBox.question(
+                self, "증분 설정 누락", message,
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+            )
+            return response == QMessageBox.StandardButton.Ok
 
         def _run_data_sequence(
             self,
-            publisher: EventPublisher,
+            publisher: WorkerEventPublisher,
             *,
-            config: Path,
-            schema_file: Path | None,
+            config: AppConfig,
+            schema_file: SchemaSnapshot | None,
             output_dir: Path,
             checkpoint_db: Path,
+            dry_run_report: Path | None,
             selected_tables: set[str] | None,
             auto_validate: bool,
         ) -> CommandResult:
@@ -853,11 +1024,14 @@ if Signal is not None:
                 schema_file=schema_file,
                 checkpoint_db=checkpoint_db,
                 event_publisher=publisher,
+                cancellation=publisher.cancellation,
                 selected_tables=selected_tables,
                 output_dir=output_dir,
+                dry_run_report_path=dry_run_report,
             )
             if not data_result.success:
                 return data_result
+            publisher.cancellation.check()
             post_index_result = self._service.run_apply_indexes(
                 config=config,
                 schema_file=schema_file,
@@ -867,6 +1041,7 @@ if Signal is not None:
             )
             if not post_index_result.success or not auto_validate:
                 return post_index_result
+            publisher.cancellation.check()
             return self._service.run_validate(
                 config=config,
                 schema_file=schema_file,
@@ -874,62 +1049,39 @@ if Signal is not None:
                 selected_tables=selected_tables,
             )
 
-        def _run_incremental_sequence(
+        def _run(
             self,
+            label: str,
+            command: Callable[[WorkerEventPublisher], CommandResult],
             *,
-            config: Path,
-            schema_file: Path | None,
-            output_dir: Path,
-            selected_tables: set[str] | None,
-            auto_validate: bool,
-        ) -> CommandResult:
-            pre_index_result = self._service.run_apply_indexes(
-                config=config,
-                schema_file=schema_file,
-                output_file=output_dir / "index-execution-pre-data.json",
-                phase=IndexApplyTiming.PRE_DATA,
-                selected_tables=selected_tables,
-            )
-            if not pre_index_result.success:
-                return pre_index_result
-            incremental_result = self._service.run_incremental(
-                config=config,
-                schema_file=schema_file,
-                output_dir=output_dir,
-                selected_tables=selected_tables,
-            )
-            if not incremental_result.success:
-                return incremental_result
-            post_index_result = self._service.run_apply_indexes(
-                config=config,
-                schema_file=schema_file,
-                output_file=output_dir / "index-execution-post-data.json",
-                phase=IndexApplyTiming.POST_DATA,
-                selected_tables=selected_tables,
-            )
-            if not post_index_result.success or not auto_validate:
-                return post_index_result
-            return self._service.run_validate(
-                config=config,
-                schema_file=schema_file,
-                output_dir=output_dir,
-                selected_tables=selected_tables,
-            )
-
-        def _run(self, label: str, command: Callable[[EventPublisher], CommandResult]) -> None:
+            refresh_target: AppConfig | None = None,
+            on_finished: Callable[[CommandResult], None] | None = None,
+        ) -> None:
             if self._thread is not None:
                 QMessageBox.warning(self, "작업 실행 중", "현재 작업이 끝난 뒤 다음 작업을 실행하세요.")
                 return
+            source_tables: tuple[TableRef, ...] = (
+                tuple(item.data(TABLE_REF_ROLE) for item in self._iter_table_items()) if refresh_target is not None else ()
+            )
+
+            def execute(publisher: WorkerEventPublisher) -> CommandResult:
+                result = command(publisher)
+                if not result.success or refresh_target is None or not source_tables:
+                    return result
+                refreshed = self._service.run_scan_target_tables(config=refresh_target, source_tables=source_tables)
+                details = refreshed.details if refreshed.success else {"target_refresh_error": refreshed.message}
+                return replace(result, details={**result.details, **details})
+
             self._thread = QThread()
-            self._worker = CommandWorker(label, command)
+            self._worker = CommandWorker(label, execute)
             self._worker.moveToThread(self._thread)
             self._running_label = label
+            self._on_worker_finished = on_finished
             self._worker.event_published.connect(self._append_event)
             self._thread.started.connect(self._worker.run)
             self._worker.completed.connect(self._command_completed)
-            self._worker.completed.connect(self._thread.quit)
-            self._worker.completed.connect(self._worker.deleteLater)
-            self._thread.finished.connect(self._thread.deleteLater)
+            self._worker.completed.connect(self._thread.quit, Qt.ConnectionType.DirectConnection)
+            self._thread.finished.connect(self._worker.deleteLater)
             self._thread.finished.connect(self._clear_worker)
             self._set_running(True)
             self._cancel_requested = False
@@ -937,45 +1089,50 @@ if Signal is not None:
             self._append_log(f"> {label}")
             self._thread.start()
 
+        def closeEvent(self, event: QCloseEvent) -> None:
+            if self._thread is None:
+                super().closeEvent(event)
+                return
+            event.ignore()
+            if self._close_after_work or self._close_prompt_open:
+                return
+
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("진행 중인 작업")
+            dialog.setText("작업이 진행 중입니다. 작업을 마친 뒤 닫거나 안전하게 중단한 뒤 닫을 수 있습니다.")
+            wait_button = dialog.addButton("작업 완료 후 닫기", QMessageBox.ButtonRole.AcceptRole)
+            cancel_button = dialog.addButton("안전하게 취소 후 닫기", QMessageBox.ButtonRole.ActionRole)
+            keep_button = dialog.addButton("계속 작업", QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(keep_button)
+            dialog.setEscapeButton(keep_button)
+            self._close_prompt_open = True
+            try:
+                dialog.exec()
+            finally:
+                self._close_prompt_open = False
+
+            choice = dialog.clickedButton()
+            if choice is not wait_button and choice is not cancel_button:
+                return
+            if self._thread is None:
+                super().closeEvent(event)
+                return
+
+            self._close_after_work = True
+            if choice is cancel_button:
+                self._cancel_running_command()
+            else:
+                self._append_log("작업이 끝나면 창을 닫습니다.")
+
         def _cancel_running_command(self) -> None:
-            if self._worker is None:
+            if self._worker is None or self._cancel_requested:
                 return
             self._cancel_requested = True
             self._worker.cancel()
             self.cancel_button.setEnabled(False)
-            if self._is_immediate_cancel_command(self._running_label):
-                self.cancel_button.setText("취소 중")
-                self.status.setText(f"취소 중: {self._running_label or '작업'}")
-                self._append_log("연결/테스트 작업을 즉시 취소합니다.")
-                self._terminate_running_thread()
-                return
-            if self._thread is not None:
-                self._thread.requestInterruption()
             self.cancel_button.setText("취소 요청됨")
             self.status.setText(f"취소 요청됨: {self._running_label or '작업'}")
-            self._append_log("취소 요청됨. 현재 처리 중인 DB 호출이 끝나면 작업을 중단합니다.")
-
-        def _is_immediate_cancel_command(self, label: str | None) -> bool:
-            return bool(label and ("연결 테스트" in label or "테스트" in label))
-
-        def _terminate_running_thread(self) -> None:
-            if self._thread is None:
-                return
-            label = self._running_label or "작업"
-            _safe_disconnect(self._thread.started)
-            _safe_disconnect(self._thread.finished)
-            self._thread.terminate()
-            self._thread.wait(3000)
-            if self._worker is not None:
-                self._worker.deleteLater()
-            if self._thread is not None:
-                self._thread.deleteLater()
-            self._thread = None
-            self._worker = None
-            self._running_label = None
-            self._set_running(False)
-            self.status.setText("취소됨")
-            self._append_log(f"{label}이 취소되었습니다.")
+            self._append_log("취소 요청됨. 진행 중인 작업이 안전하게 중단할 지점에 도달할 때까지 기다립니다.")
 
         @Slot(object)
         def _append_event(self, event: MigrationEvent) -> None:
@@ -986,34 +1143,68 @@ if Signal is not None:
 
         @Slot(object)
         def _command_completed(self, result: CommandResult) -> None:
+            self.cancel_button.setEnabled(False)
+            if result.command == "dry-run" and (self._cancel_requested or result.status == "cancelled"):
+                report_run = result.details.get("report_run")
+                if isinstance(report_run, ReportRun):
+                    try:
+                        report_run.discard()
+                    except ReportWriteError as exc:
+                        self._append_log(f"취소한 검토 리포트를 삭제하지 못했습니다. {exc}")
+                elif not result.success and result.status != "cancelled":
+                    self._append_log(result.message)
+                result = _cancelled_result(result.command)
             label = self._running_label or "작업"
-            self._set_running(False)
-            self.status.setText("준비됨" if result.success else "실패")
+            cancelled = result.status == "cancelled"
+            closing = self._close_after_work or self._close_prompt_open
+            self.status.setText("취소됨" if cancelled else f"{label} 완료" if result.success else f"{label} 실패")
             self._append_log(result.message)
+            if self._on_worker_finished is not None:
+                self._worker_result = result
+                return
+            target_tables = result.details.get("target_tables")
+            if target_tables is not None:
+                self._target_table_options = tuple(target_tables)
             if result.success and result.command == "scan-tables":
-                self._target_table_options = tuple(result.details.get("target_tables", ()))
-                self._last_dry_run_tables = {}
-                self._last_dry_run_report = None
+                self._invalidate_dry_run()
                 self._populate_tables(result.details.get("tables", ()))
+            elif target_tables is not None:
+                for item in self._iter_table_items():
+                    self._refresh_table_item_label(item)
+            if error := result.details.get("target_refresh_error"):
+                self._append_log(f"대상 테이블 상태를 갱신하지 못했습니다. {error}")
             if result.success and result.command == "dry-run" and result.report_html is not None:
-                self._last_dry_run_report = result.report_html
+                approval = result.details.get("approval")
+                self._dry_run_approval = approval if isinstance(approval, DryRunApproval) else None
                 self._load_dry_run_summary(result.report_html)
-            if result.success and result.command == "generate-manual-ddl":
+            if not closing and result.success and result.command == "generate-manual-ddl":
                 self._open_manual_ddl_dialog(result)
-            if result.success and result.report_html is not None:
+            if result.report_html is not None:
                 self._last_report_html = result.report_html
-                if self.generate_report.isChecked():
+                if not closing and self.generate_report.isChecked():
                     QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.report_html.resolve())))
-            if not result.success and result.command in {"migrate-data", "resume", "retry-failed", "full-selected-migration"}:
-                self.recovery_group.setVisible(True)
-            if not result.success:
+            if not closing and not result.success and not cancelled:
                 QMessageBox.warning(self, f"{label} 실패", result.message)
 
         @Slot()
         def _clear_worker(self) -> None:
+            thread = self._thread
+            if thread is not None:
+                thread.wait()
+                thread.deleteLater()
             self._thread = None
             self._worker = None
             self._running_label = None
+            on_finished, result = self._on_worker_finished, self._worker_result
+            self._on_worker_finished = None
+            self._worker_result = None
+            if self._close_after_work:
+                self._close_after_work = False
+                self.close()
+                return
+            self._set_running(False)
+            if on_finished is not None and result is not None:
+                on_finished(result)
 
         def _set_running(self, running: bool) -> None:
             for button in self._buttons:
@@ -1022,10 +1213,25 @@ if Signal is not None:
             self.cancel_button.setText("취소")
             if not running:
                 self._set_table_actions_enabled(self.table_list.rowCount() > 0)
+                self._refresh_recovery_actions()
 
         def _set_table_actions_enabled(self, enabled: bool) -> None:
             for button in self._table_actions:
                 button.setEnabled(enabled)
+
+        def _refresh_recovery_actions(self) -> None:
+            resume = retry = False
+            if self._config().is_file() and self._checkpoint_db().is_file():
+                try:
+                    job_id = load_config(self._config()).job.name
+                    store = CheckpointStore(self._checkpoint_db())
+                    resume = bool(store.resumable_tables(job_id))
+                    retry = bool(store.failed_tables(job_id))
+                except (ConfigLoadError, OSError, sqlite3.Error) as exc:
+                    self._append_log(f"복구 가능한 체크포인트를 읽지 못했습니다: {exc}")
+            self.recovery_group.setVisible(resume or retry)
+            self.resume_button.setEnabled(resume)
+            self.retry_button.setEnabled(retry)
 
         def _clear_screen_log(self) -> None:
             self.log.clear()
@@ -1085,11 +1291,18 @@ if Signal is not None:
                 QMessageBox.warning(self, "DDL 저장 실패", str(exc))
 
         def _open_settings(self) -> None:
+            original_config = self._config().absolute()
             dialog = SettingsDialog(self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.config_label.setText(f"설정 파일: {self.config_path.text()}")
                 self._save_gui_path_state()
-                self._load_config_into_form(show_errors=True)
+                if self._config().absolute() != original_config:
+                    self._load_config_into_form(show_errors=True)
+                    self._target_table_options = ()
+                    self._populate_tables(())
+                else:
+                    self._invalidate_dry_run()
+                    self._refresh_recovery_actions()
 
         def _open_tunnel_settings(self, side: str) -> None:
             current = self._source_tunnel_config if side == "source" else self._target_tunnel_config
@@ -1115,6 +1328,7 @@ if Signal is not None:
             port.setValue(tunnel.local_port)
 
         def _load_config_into_form(self, *, show_errors: bool) -> None:
+            self._invalidate_dry_run()
             try:
                 config = load_config(self._config())
             except ConfigLoadError as exc:
@@ -1143,13 +1357,16 @@ if Signal is not None:
             self._set_existing_table_policy(policy if policy in GUI_EXISTING_TABLE_POLICIES else ExistingTablePolicy.SKIP)
             self._manual_apply_foreign_keys = config.migration.apply_foreign_keys
             self.apply_foreign_keys.setChecked(config.migration.apply_foreign_keys)
-            self.migration_mode.setCurrentText(GUI_MIGRATION_MODE_LABELS.get(config.migration.mode, "기본 이관"))
-            self._sync_foreign_key_option()
+            mode = config.migration.mode
+            self._last_non_incremental_mode = mode if mode in GUI_MIGRATION_MODE_LABELS and mode is not MigrationMode.INCREMENTAL else MigrationMode.DDL_AND_DML
+            mode = MigrationMode.INCREMENTAL if config.incremental.enabled else mode
+            self.migration_mode.setCurrentText(GUI_MIGRATION_MODE_LABELS.get(mode, "기본 이관"))
+            self._sync_migration_mode()
             self.batch_size.setValue(config.migration.batch_size)
             self.commit_interval.setValue(config.migration.commit_interval)
             self.parallel_table_count.setValue(config.migration.parallel_table_count)
             self.throttle_sleep_ms.setValue(config.migration.throttle_sleep_ms)
-            self.incremental_enabled.setChecked(config.incremental.enabled)
+            self._refresh_recovery_actions()
 
         def _save_form_to_config(self) -> bool:
             try:
@@ -1181,14 +1398,10 @@ if Signal is not None:
             config.migration.parallel_table_count = self.parallel_table_count.value()
             config.migration.throttle_sleep_ms = self.throttle_sleep_ms.value()
             config.report.output_dir = str(self._output_dir())
-            config.incremental.enabled = self.incremental_enabled.isChecked()
+            config.incremental.enabled = config.migration.mode is MigrationMode.INCREMENTAL
             self._save_table_run_configs(config)
             try:
-                self._config().parent.mkdir(parents=True, exist_ok=True)
-                self._config().write_text(
-                    yaml.safe_dump(config.model_dump(by_alias=True, mode="json"), sort_keys=False, allow_unicode=True),
-                    encoding="utf-8",
-                )
+                _write_gui_config(self._config(), config)
             except OSError as exc:
                 QMessageBox.warning(self, "설정 파일 저장 실패", str(exc))
                 return False
@@ -1240,7 +1453,23 @@ if Signal is not None:
                 return
             self._manual_apply_foreign_keys = checked
 
-        def _sync_foreign_key_option(self, _mode: str | None = None) -> None:
+        def _select_incremental_mode(self, checked: bool) -> None:
+            mode = MigrationMode.INCREMENTAL if checked else self._last_non_incremental_mode
+            self.migration_mode.setCurrentText(GUI_MIGRATION_MODE_LABELS[mode])
+
+        def _sync_migration_mode(self, _label: str | None = None) -> None:
+            mode = self._selected_migration_mode()
+            incremental = mode is MigrationMode.INCREMENTAL
+            if not incremental:
+                self._last_non_incremental_mode = mode
+            with QSignalBlocker(self.incremental_enabled):
+                self.incremental_enabled.setChecked(incremental)
+            self.existing_table_policy.setEnabled(not incremental)
+            self.auto_validate.setEnabled(not incremental)
+            self.auto_validate.setToolTip("증분 실행은 워터마크 대조 결과를 증분 리포트에 기록합니다." if incremental else "")
+            self._sync_foreign_key_option()
+
+        def _sync_foreign_key_option(self) -> None:
             mode = self.migration_mode.currentText()
             self._syncing_foreign_key_option = True
             try:
@@ -1272,13 +1501,17 @@ if Signal is not None:
             self.table_list.setRowCount(0)
             self.table_search.clear()
             config = self._current_form_config()
+            try:
+                table_configs = load_config(self._config()).tables if self._config().is_file() else {}
+            except (ConfigLoadError, OSError) as exc:
+                self._append_log(f"테이블 설정을 읽지 못했습니다: {exc}")
+                table_configs = {}
             for table in tables:
-                source_schema = table.identifier.rsplit(".", 1)[0]
-                default_target_schema = _default_target_schema_name(config, source_schema)
+                default_target_schema = _default_target_schema_name(config, table.schema)
                 row = self.table_list.rowCount()
                 self.table_list.insertRow(row)
                 item = QTableWidgetItem()
-                self._set_initial_table_item_data(item, table, default_target_schema)
+                self._set_initial_table_item_data(item, table, default_target_schema, table_configs.get(table.identifier))
                 self.table_list.setItem(row, 0, item)
                 checkbox = QCheckBox()
                 checkbox.setChecked(True)
@@ -1304,12 +1537,8 @@ if Signal is not None:
             self._refresh_table_selected_count()
 
         def _set_all_tables(self, checked: bool) -> None:
-            for item in self._iter_table_items():
-                self._set_table_selected(item, checked, sync_checkbox=False)
-                checkbox = self._row_checkbox(item)
-                if checkbox is not None:
-                    checkbox.setChecked(checked)
-            self._refresh_table_selected_count()
+            for row, item in enumerate(self._iter_table_items()):
+                self._set_table_selected(item, checked and not self.table_list.isRowHidden(row))
 
         def _selected_tables(self) -> set[str] | None:
             if self.table_list.rowCount() == 0:
@@ -1322,10 +1551,11 @@ if Signal is not None:
             return selected
 
         def _save_table_run_configs(self, config: AppConfig) -> None:
+            empty_table_config = TableRunConfig()
             for item in self._iter_table_items():
                 identifier = str(item.data(TABLE_ID_ROLE))
-                source_schema, source_table = identifier.rsplit(".", 1)
-                default_target_schema = _default_target_schema_name(config, identifier.rsplit(".", 1)[0])
+                source_ref: TableRef = item.data(TABLE_REF_ROLE)
+                default_target_schema = _default_target_schema_name(config, source_ref.schema)
                 target_schema = str(item.data(TARGET_SCHEMA_ROLE) or "").strip()
                 target_table = str(item.data(TARGET_TABLE_ROLE) or "").strip()
                 watermark_column = str(item.data(WATERMARK_COLUMN_ROLE) or "").strip()
@@ -1337,11 +1567,8 @@ if Signal is not None:
                 comment = str(item.data(TABLE_COMMENT_ROLE) or "").strip()
                 if not target_schema or target_schema == default_target_schema:
                     target_schema = None
-                if not target_table or target_table == source_table:
+                if not target_table or target_table == source_ref.name:
                     target_table = None
-                if not any((target_schema, target_table, comment, watermark_column, start_value, end_value, source_only_columns, column_mappings, type_overrides)):
-                    config.tables.pop(identifier, None)
-                    continue
                 table_config = config.tables.get(identifier, TableRunConfig())
                 table_config.target_schema = target_schema
                 table_config.target_table = target_table
@@ -1351,25 +1578,32 @@ if Signal is not None:
                 table_config.incremental.end_value = end_value or None
                 table_config.source_only_columns = source_only_columns
                 _apply_column_mappings_to_config(table_config, tuple(item.data(TABLE_COLUMNS_ROLE) or ()), column_mappings, type_overrides)
-                config.tables[identifier] = table_config
+                if table_config == empty_table_config:
+                    config.tables.pop(identifier, None)
+                else:
+                    config.tables[identifier] = table_config
 
-        def _set_initial_table_item_data(self, item: QTableWidgetItem, table: TableSelection, default_target_schema: str) -> None:
+        def _set_initial_table_item_data(
+            self, item: QTableWidgetItem, table: TableSelection, default_target_schema: str, table_config: TableRunConfig | None,
+        ) -> None:
+            table_config = table_config or TableRunConfig()
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             item.setData(TABLE_ID_ROLE, table.identifier)
-            item.setData(TARGET_TABLE_ROLE, table.table)
-            item.setData(TARGET_SCHEMA_ROLE, default_target_schema)
-            item.setData(WATERMARK_COLUMN_ROLE, "")
-            item.setData(WATERMARK_START_ROLE, "")
-            item.setData(WATERMARK_END_ROLE, "")
+            item.setData(TABLE_REF_ROLE, TableRef(table.schema, table.table))
+            item.setData(TARGET_TABLE_ROLE, table_config.target_table or table.table)
+            item.setData(TARGET_SCHEMA_ROLE, table_config.target_schema or default_target_schema)
+            item.setData(WATERMARK_COLUMN_ROLE, table_config.incremental.watermark_column or "")
+            item.setData(WATERMARK_START_ROLE, table_config.incremental.start_value or "")
+            item.setData(WATERMARK_END_ROLE, table_config.incremental.end_value or "")
             item.setData(COLUMN_COUNT_ROLE, table.column_count)
             item.setData(ESTIMATED_ROWS_ROLE, table.estimated_rows)
             item.setData(HAS_PRIMARY_KEY_ROLE, table.has_primary_key)
             item.setData(TABLE_SELECTED_ROLE, True)
-            item.setData(SOURCE_ONLY_COLUMNS_ROLE, "")
+            item.setData(SOURCE_ONLY_COLUMNS_ROLE, _source_only_columns_to_text(table_config.source_only_columns))
             item.setData(TABLE_COLUMNS_ROLE, table.columns)
-            item.setData(TABLE_COMMENT_ROLE, "")
-            item.setData(COLUMN_MAPPINGS_ROLE, {})
-            item.setData(TYPE_OVERRIDES_ROLE, {})
+            item.setData(TABLE_COMMENT_ROLE, table_config.comment or "")
+            item.setData(COLUMN_MAPPINGS_ROLE, _column_mappings_from_config(table_config))
+            item.setData(TYPE_OVERRIDES_ROLE, _type_overrides_from_config(table_config))
 
         def _table_item_label(self, table: TableSelection, item: QTableWidgetItem) -> str:
             source_schema = table.identifier.rsplit(".", 1)[0]
@@ -1416,11 +1650,11 @@ if Signal is not None:
             widget = self.table_list.cellWidget(self._table_item_row(item), 0)
             return widget.findChild(QCheckBox) if widget is not None else None
 
-        def _set_table_selected(self, item: QTableWidgetItem, checked: bool, *, sync_checkbox: bool = True) -> None:
+        def _set_table_selected(self, item: QTableWidgetItem, checked: bool) -> None:
             item.setData(TABLE_SELECTED_ROLE, checked)
-            if sync_checkbox:
-                checkbox = self._row_checkbox(item)
-                if checkbox is not None and checkbox.isChecked() != checked:
+            checkbox = self._row_checkbox(item)
+            if checkbox is not None and checkbox.isChecked() != checked:
+                with QSignalBlocker(checkbox):
                     checkbox.setChecked(checked)
             self._refresh_table_selected_count()
 
@@ -1456,6 +1690,9 @@ if Signal is not None:
             self._edit_target_table_settings(item)
 
         def _edit_target_table_settings(self, item: QTableWidgetItem | None = None) -> None:
+            if self._thread is not None:
+                QMessageBox.warning(self, "작업 실행 중", "현재 작업이 끝난 뒤 다음 작업을 실행하세요.")
+                return
             item = item or self._current_table_item()
             if item is None:
                 QMessageBox.warning(self, "테이블 선택 필요", "대상 설정을 바꿀 테이블을 선택하세요.")
@@ -1480,7 +1717,7 @@ if Signal is not None:
             type_overrides = dict(item.data(TYPE_OVERRIDES_ROLE) or {})
             columns = tuple(item.data(TABLE_COLUMNS_ROLE) or ())
             target_dbms = self._current_form_config().target.dbms
-            data_preview = self._load_table_data_preview(identifier, current_schema, current, column_mappings, type_overrides, source_only_actions)
+            config_path, schema_file = self._config(), self._schema_file()
             form.addRow("대상 스키마", target_schema)
             form.addRow("대상 테이블", _inline_row(target_table, table_status))
             form.addRow("코멘트", comment)
@@ -1488,37 +1725,20 @@ if Signal is not None:
 
             tabs = QTabWidget()
             mapping_state_holder: dict[str, dict[str, QComboBox]] = {}
-            preview_dirty = {"value": False}
-            preview_refreshing = {"value": False}
+            preview_dirty = False
+            preview_loading = False
+            dialog_open = True
 
             def mark_preview_dirty() -> None:
-                preview_dirty["value"] = True
+                nonlocal preview_dirty
+                preview_dirty = True
 
             target_columns = _target_columns_for(self._target_table_options, current_schema, target_table.currentText())
             columns_widget, mapping_state = _columns_mapping_widget(columns, target_columns, column_mappings, type_overrides, source_only_actions, target_dbms=target_dbms, on_change=mark_preview_dirty)
             mapping_state_holder.update(mapping_state)
-            initial_mappings = _column_mapping_state_to_dict(mapping_state_holder.get("target", {}))
-            initial_type_overrides = _type_override_state_to_dict(mapping_state_holder.get("type", {}), columns, target_columns, initial_mappings, target_dbms)
-            initial_actions = _source_only_state_to_dict(mapping_state_holder.get("action", {}), initial_mappings)
-            initial_mappings = _without_ignored_column_mappings(initial_mappings, initial_actions)
-            initial_type_overrides = _without_ignored_type_overrides(initial_type_overrides, initial_actions)
             columns_tab_index = tabs.addTab(columns_widget, f"Columns ({len(columns)})")
-            data_tab_index = tabs.addTab(_data_preview_widget(data_preview, columns), "Data Preview")
-            ddl_tab_index = tabs.addTab(
-                _ddl_preview_widget(
-                    dry_run_table,
-                    current_schema,
-                    target_table.currentText(),
-                    target_dbms,
-                    columns,
-                    target_columns,
-                    initial_mappings,
-                    initial_type_overrides,
-                    initial_actions,
-                    existing=_is_existing_target_table(self._target_table_options, current_schema, target_table.currentText(), dry_run_table),
-                ),
-                "DDL Preview",
-            )
+            data_tab_index = tabs.addTab(QWidget(), "Data Preview")
+            ddl_tab_index = tabs.addTab(QWidget(), "DDL Preview")
             incremental_widget, incremental_fields = _incremental_settings_widget(
                 columns,
                 str(item.data(WATERMARK_COLUMN_ROLE) or ""),
@@ -1528,54 +1748,73 @@ if Signal is not None:
             tabs.addTab(incremental_widget, "Incremental")
             layout.addWidget(tabs, stretch=1)
 
-            def refresh_preview_tabs() -> None:
-                if preview_refreshing["value"]:
+            def replace_tab(index: int, widget: QWidget) -> None:
+                current_index = tabs.currentIndex()
+                old_widget = tabs.widget(index)
+                title = tabs.tabText(index)
+                with QSignalBlocker(tabs):
+                    tabs.removeTab(index)
+                    tabs.insertTab(index, widget, title)
+                    tabs.setCurrentIndex(current_index)
+                old_widget.deleteLater()
+
+            def preview_finished(result: CommandResult) -> None:
+                nonlocal preview_loading
+                preview_loading = False
+                if not dialog_open:
                     return
-                preview_refreshing["value"] = True
+                if preview_dirty:
+                    refresh_preview_tabs()
+                    return
+                data = result.details if result.success else {"message": result.message}
+                replace_tab(data_tab_index, _data_preview_widget(data, columns))
+
+            def refresh_preview_tabs() -> None:
+                nonlocal preview_dirty, preview_loading
+                if preview_loading:
+                    preview_dirty = True
+                    return
+                preview_dirty = False
+                preview_loading = True
                 selected_schema = target_schema.text().strip() or current_schema
                 selected_table = target_table.currentText().strip()
+                selected_target_columns = _target_columns_for(self._target_table_options, selected_schema, selected_table)
                 current_mappings = _column_mapping_state_to_dict(mapping_state_holder.get("target", {}))
-                current_type_overrides = _type_override_state_to_dict(mapping_state_holder.get("type", {}), columns, target_columns, current_mappings, target_dbms)
+                current_type_overrides = _type_override_state_to_dict(mapping_state_holder.get("type", {}), columns, selected_target_columns, current_mappings, target_dbms)
                 current_actions = _source_only_state_to_dict(mapping_state_holder.get("action", {}), current_mappings)
                 current_mappings = _without_ignored_column_mappings(current_mappings, current_actions)
                 current_type_overrides = _without_ignored_type_overrides(current_type_overrides, current_actions)
-                selected_target_columns = _target_columns_for(self._target_table_options, selected_schema, selected_table)
-
-                refreshed_preview = self._load_table_data_preview(identifier, selected_schema, selected_table, current_mappings, current_type_overrides, current_actions)
-                current_index = tabs.currentIndex()
-                try:
-                    tabs.blockSignals(True)
-                    old_data_widget = tabs.widget(data_tab_index)
-                    tabs.removeTab(data_tab_index)
-                    tabs.insertTab(data_tab_index, _data_preview_widget(refreshed_preview, columns), "Data Preview")
-                    if old_data_widget is not None:
-                        old_data_widget.deleteLater()
-
-                    old_ddl_widget = tabs.widget(ddl_tab_index)
-                    tabs.removeTab(ddl_tab_index)
-                    tabs.insertTab(
-                        ddl_tab_index,
-                        _ddl_preview_widget(
-                            dry_run_table,
-                            selected_schema,
-                            selected_table,
-                            target_dbms,
-                            columns,
-                            selected_target_columns,
-                            current_mappings,
-                            current_type_overrides,
-                            current_actions,
-                            existing=_is_existing_target_table(self._target_table_options, selected_schema, selected_table, dry_run_table),
-                        ),
-                        "DDL Preview",
-                    )
-                    if old_ddl_widget is not None:
-                        old_ddl_widget.deleteLater()
-                    tabs.setCurrentIndex(current_index)
-                    preview_dirty["value"] = False
-                finally:
-                    tabs.blockSignals(False)
-                    preview_refreshing["value"] = False
+                replace_tab(data_tab_index, _data_preview_widget({"message": "샘플 데이터를 조회하는 중입니다."}, columns))
+                replace_tab(
+                    ddl_tab_index,
+                    _ddl_preview_widget(
+                        dry_run_table,
+                        selected_schema,
+                        selected_table,
+                        target_dbms,
+                        columns,
+                        selected_target_columns,
+                        current_mappings,
+                        current_type_overrides,
+                        current_actions,
+                        existing=_is_existing_target_table(self._target_table_options, selected_schema, selected_table, dry_run_table),
+                    ),
+                )
+                self._run(
+                    "테이블 미리보기",
+                    lambda publisher: self._service.run_table_preview(
+                        config=config_path,
+                        schema_file=schema_file,
+                        table_identifier=identifier,
+                        target_schema=selected_schema,
+                        target_table=selected_table,
+                        column_mappings=current_mappings,
+                        type_overrides=current_type_overrides,
+                        source_only_actions=current_actions,
+                        cancellation=publisher.cancellation,
+                    ),
+                    on_finished=preview_finished,
+                )
 
             def refresh_target_table_preview(_value: str | None = None) -> None:
                 selected_schema = target_schema.text().strip() or current_schema
@@ -1598,21 +1837,11 @@ if Signal is not None:
                 )
                 mapping_state_holder.clear()
                 mapping_state_holder.update(refreshed_state)
-                current_index = tabs.currentIndex()
-                try:
-                    tabs.blockSignals(True)
-                    old_widget = tabs.widget(columns_tab_index)
-                    tabs.removeTab(columns_tab_index)
-                    tabs.insertTab(columns_tab_index, refreshed_widget, f"Columns ({len(columns)})")
-                    if old_widget is not None:
-                        old_widget.deleteLater()
-                    tabs.setCurrentIndex(current_index)
-                finally:
-                    tabs.blockSignals(False)
+                replace_tab(columns_tab_index, refreshed_widget)
                 refresh_preview_tabs()
 
             def refresh_preview_on_tab_change(index: int) -> None:
-                if preview_dirty["value"] and index in {data_tab_index, ddl_tab_index}:
+                if preview_dirty and index in {data_tab_index, ddl_tab_index}:
                     refresh_preview_tabs()
 
             target_table.currentTextChanged.connect(refresh_target_table_preview)
@@ -1634,7 +1863,13 @@ if Signal is not None:
             buttons.accepted.connect(accept_if_valid)
             buttons.rejected.connect(dialog.reject)
             layout.addWidget(buttons)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+            refresh_preview_tabs()
+            result = dialog.exec()
+            dialog_open = False
+            dialog.deleteLater()
+            if preview_loading and self._worker is not None:
+                self._worker.cancel()
+            if result != QDialog.DialogCode.Accepted:
                 return
             item.setData(TARGET_SCHEMA_ROLE, target_schema.text().strip() or _default_target_schema_name(self._current_form_config(), source_schema))
             item.setData(TARGET_TABLE_ROLE, target_table.currentText().strip() or source_table)
@@ -1657,33 +1892,6 @@ if Signal is not None:
             item.setData(WATERMARK_START_ROLE, incremental_fields["start"].text().strip())
             item.setData(WATERMARK_END_ROLE, incremental_fields["end"].text().strip())
             self._refresh_table_item_label(item)
-
-        def _load_table_data_preview(
-            self,
-            identifier: str,
-            target_schema: str,
-            target_table: str,
-            column_mappings: dict[str, str],
-            type_overrides: dict[str, str],
-            source_only_actions: dict[str, SourceOnlyColumnAction],
-        ) -> dict:
-            try:
-                result = self._service.run_table_preview(
-                    config=self._config(),
-                    schema_file=self._schema_file(),
-                    table_identifier=identifier,
-                    target_schema=target_schema,
-                    target_table=target_table,
-                    column_mappings=column_mappings,
-                    type_overrides=type_overrides,
-                    source_only_actions=source_only_actions,
-                    sample_size=30,
-                )
-            except Exception as exc:
-                return {"columns": (), "rows": (), "message": f"Data Preview 조회 실패: {exc}"}
-            if not result.success:
-                return {"columns": (), "rows": (), "message": result.message}
-            return result.details
 
         def _edit_incremental_table_settings(self, item: QTableWidgetItem | None = None) -> None:
             self._edit_table_settings(item)
@@ -1720,35 +1928,69 @@ if Signal is not None:
                 row_count_label.setText(_format_estimated_rows(item.data(ESTIMATED_ROWS_ROLE)))
                 row_count_label.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        def _confirm_write_operation(self, operation: str) -> bool:
-            if not self._ensure_tables_selected():
-                return False
+        def _invalidate_dry_run(self) -> None:
+            self._dry_run_approval = None
+            self._last_dry_run_tables = {}
+
+        def _review_command_context(
+            self, *, incremental: bool = False,
+        ) -> tuple[AppConfig, SchemaSnapshot | None, Path, Path, set[str] | None] | None:
+            config_path, schema_file, output_dir, checkpoint_db, selected_tables = self._command_context()
             try:
-                app_config = load_config(self._config())
-            except ConfigLoadError as exc:
+                config = load_config(config_path)
+                snapshot = load_schema_snapshot_from_json(schema_file, source_dbms=config.source.dbms) if schema_file else None
+            except (ConfigLoadError, SchemaSnapshotLoadError, OSError) as exc:
                 QMessageBox.warning(self, "설정 오류", str(exc))
-                return False
-            destructive_candidate_count = None
-            if app_config.migration.existing_table_policy is ExistingTablePolicy.OVERWRITE:
-                overwrite_candidates = self._selected_existing_target_tables()
-                destructive_candidate_count = len(overwrite_candidates)
-                if overwrite_candidates and not self._confirm_overwrite_operation(operation, app_config, overwrite_candidates):
-                    return False
-            gate = evaluate_dry_run_gate(
-                app_config,
-                self._last_dry_run_report,
-                destructive_candidate_count=destructive_candidate_count,
-            )
+                return None
+            if incremental:
+                config.migration.existing_table_policy = ExistingTablePolicy.SKIP
+                config.migration.apply_indexes = False
+            return config, snapshot, output_dir, checkpoint_db, selected_tables
+
+        def _prepare_write(
+            self, operation: str, *, recovery: bool = False, failed_only: bool = False, incremental: bool = False,
+        ) -> tuple[AppConfig, SchemaSnapshot | None, Path, Path, set[str] | None, Path | None] | None:
+            if not self._save_form_to_config() or not self._ensure_tables_selected():
+                return None
+            context = self._review_command_context(incremental=incremental)
+            if context is None:
+                return None
+            app_config, snapshot, output_dir, checkpoint_db, selected_tables = context
+            if recovery and selected_tables is None:
+                try:
+                    if checkpoint_db.is_file():
+                        store = CheckpointStore(checkpoint_db)
+                        pending = store.failed_tables(app_config.job.name) if failed_only else store.resumable_tables(app_config.job.name)
+                        selected_tables = {table_key(table) for table in pending}
+                except (OSError, sqlite3.Error) as exc:
+                    QMessageBox.warning(self, "체크포인트 오류", str(exc))
+                    return None
+                if not selected_tables:
+                    QMessageBox.warning(self, "복구 대상 없음", "현재 작업의 복구 가능한 체크포인트가 없습니다.")
+                    return None
+            report_path = None
+            if self._dry_run_approval is not None:
+                scope = DryRunScope.capture(app_config, selected_tables, snapshot)
+                report_path = self._dry_run_approval.report_for(scope)
+                if report_path is None:
+                    self._invalidate_dry_run()
+            gate = evaluate_dry_run_gate(app_config, report_path)
             if not gate.allowed:
                 QMessageBox.warning(self, "검토 실행 필요", gate.message)
-                return False
+                return None
+            if incremental and not self._confirm_incremental_scope(app_config, selected_tables or set()):
+                return None
+            if app_config.migration.existing_table_policy is ExistingTablePolicy.OVERWRITE:
+                candidates = self._selected_existing_target_tables()
+                if not self._confirm_overwrite_operation(operation, app_config, candidates):
+                    return None
             expected = app_config.target.database
             entered, ok = QInputDialog.getText(
                 self,
                 operation,
                 f"{operation}은 대상 데이터베이스 '{expected}'에 쓸 수 있습니다. 계속하려면 대상 데이터베이스 이름을 입력하세요.",
             )
-            return ok and entered == expected
+            return (app_config, snapshot, output_dir, checkpoint_db, selected_tables, report_path) if ok and entered == expected else None
 
         def _set_existing_table_policy(self, policy: ExistingTablePolicy) -> None:
             for index in range(self.existing_table_policy.count()):
@@ -1769,7 +2011,7 @@ if Signal is not None:
                 table_lines += f"\n... 외 {len(candidates) - 20}개"
             warning = (
                 f"{operation}은 overwrite 정책으로 실행됩니다.\n\n"
-                "아래 대상 DB 기존 테이블이 삭제되고 다시 생성될 수 있습니다.\n"
+                "실행 시 이관 대상 테이블이 이미 있으면 삭제 후 다시 생성합니다.\n"
                 "이 작업은 target 데이터를 잃게 만들 수 있으며 자동 백업 테이블은 아직 생성하지 않습니다.\n"
                 "실행 기록은 overwrite-audit.sqlite에 남습니다.\n\n"
                 f"대상 DB: {app_config.target.host}/{app_config.target.database}\n"
@@ -2029,15 +2271,23 @@ if Signal is not None:
             layout.addWidget(paths)
 
             advanced = QGroupBox("고급 이관 설정")
+            advanced.setToolTip("위에 선택한 YAML 설정 파일에 저장합니다.")
             advanced_form = QFormLayout(advanced)
             self.batch_size = _spin(1, 10_000_000)
             self.commit_interval = _spin(1, 10_000_000)
             self.parallel_table_count = _spin(1, 64)
             self.throttle_sleep_ms = _spin(0, 60_000)
-            self.batch_size.setValue(window.batch_size.value())
-            self.commit_interval.setValue(window.commit_interval.value())
-            self.parallel_table_count.setValue(window.parallel_table_count.value())
-            self.throttle_sleep_ms.setValue(window.throttle_sleep_ms.value())
+            self._advanced_inputs = {
+                "batch_size": self.batch_size,
+                "commit_interval": self.commit_interval,
+                "parallel_table_count": self.parallel_table_count,
+                "throttle_sleep_ms": self.throttle_sleep_ms,
+            }
+            for name, field in self._advanced_inputs.items():
+                field.setValue(getattr(window, name).value())
+            self._advanced_config_path = window._config().absolute()
+            self._loaded_values = self._advanced_values()
+            self.config_path.editingFinished.connect(self._load_selected_config)
             advanced_form.addRow("Batch size", self.batch_size)
             advanced_form.addRow("Commit interval", self.commit_interval)
             advanced_form.addRow("Parallel table count", self.parallel_table_count)
@@ -2050,20 +2300,48 @@ if Signal is not None:
             layout.addWidget(buttons)
 
         def accept(self) -> None:
-            self._window.config_path.setText(self.config_path.text())
+            config = self._load_selected_config()
+            if config is None:
+                return
+            values = self._advanced_values()
+            changes = {name: value for name, value in values.items() if value != self._loaded_values[name]}
+            if changes:
+                config.migration = config.migration.model_copy(update=changes)
+                try:
+                    _write_gui_config(self._advanced_config_path, config)
+                except OSError as exc:
+                    QMessageBox.warning(self, "설정 파일 저장 실패", str(exc))
+                    return
+            self._window.config_path.setText(self.config_path.text().strip())
             self._window.schema_path.setText(self.schema_path.text())
             self._window.output_dir.setText(self.output_dir.text())
             self._window.checkpoint_path.setText(self.checkpoint_path.text())
-            self._window.batch_size.setValue(self.batch_size.value())
-            self._window.commit_interval.setValue(self.commit_interval.value())
-            self._window.parallel_table_count.setValue(self.parallel_table_count.value())
-            self._window.throttle_sleep_ms.setValue(self.throttle_sleep_ms.value())
+            for name, value in values.items():
+                getattr(self._window, name).setValue(value)
             super().accept()
+
+        def _advanced_values(self) -> dict[str, int]:
+            return {name: field.value() for name, field in self._advanced_inputs.items()}
+
+        def _load_selected_config(self) -> AppConfig | None:
+            path = Path(self.config_path.text().strip()).expanduser().absolute()
+            try:
+                config = load_config(path) if path.exists() else AppConfig()
+            except (ConfigLoadError, OSError, UnicodeError) as exc:
+                QMessageBox.warning(self, "설정 파일 읽기 실패", str(exc))
+                return None
+            if path != self._advanced_config_path:
+                for name, field in self._advanced_inputs.items():
+                    field.setValue(getattr(config.migration, name))
+                self._advanced_config_path = path
+                self._loaded_values = self._advanced_values()
+            return config
 
         def _choose_config(self) -> None:
             path, _ = QFileDialog.getOpenFileName(self, "설정 파일 선택", str(Path.cwd()), "YAML files (*.yml *.yaml);;All files (*)")
             if path:
                 self.config_path.setText(path)
+                self._load_selected_config()
 
         def _choose_schema(self) -> None:
             path, _ = QFileDialog.getOpenFileName(self, "스키마 스냅샷 선택", str(Path.cwd()), "JSON files (*.json);;All files (*)")
@@ -2079,6 +2357,19 @@ if Signal is not None:
             path, _ = QFileDialog.getSaveFileName(self, "Checkpoint DB 선택", str(Path.cwd()), "SQLite files (*.sqlite *.db);;All files (*)")
             if path:
                 self.checkpoint_path.setText(path)
+
+
+    def _write_gui_config(path: Path, config: AppConfig) -> None:
+        data = yaml.safe_dump(config.model_dump(by_alias=True, mode="json"), sort_keys=False, allow_unicode=True).encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file = QSaveFile(str(path))
+        if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError(f"{path} - {file.errorString()}")
+        if file.write(data) != len(data):
+            file.cancelWriting()
+            raise OSError(f"{path} - {file.errorString()}")
+        if not file.commit():
+            raise OSError(f"{path} - {file.errorString()}")
 
 
     def _path_row(line_edit: QLineEdit, handler: Callable[[], None], label: str) -> QWidget:
@@ -2187,7 +2478,7 @@ if Signal is not None:
     def _target_table_grid_status(target_tables: tuple[TableSelection, ...], schema: str, table_name: str) -> str:
         for target in target_tables:
             if target.schema == schema and target.table == table_name:
-                return "동일"
+                return "기존"
         return "신규"
 
 
@@ -2246,10 +2537,12 @@ if Signal is not None:
         type_overrides: dict[str, str],
     ) -> None:
         source_column_names = {column.name for column in source_columns}
+        previous_columns = table_config.columns
         table_config.columns = {
             target_column: column_config
-            for target_column, column_config in table_config.columns.items()
-            if not column_config.source or column_config.source not in source_column_names
+            for target_column, column_config in previous_columns.items()
+            if (not column_config.source or column_config.source not in source_column_names
+                or column_config.skip or column_config.null or column_config.default is not None)
         }
         target_by_source = {source_column: target_column for source_column, target_column in column_mappings.items() if source_column and target_column}
         for source_column in sorted(set(target_by_source) | set(type_overrides)):
@@ -2257,7 +2550,7 @@ if Signal is not None:
             target_type = type_overrides.get(source_column)
             if not source_column or not target_column or (source_column == target_column and target_type is None):
                 continue
-            existing = table_config.columns.get(target_column)
+            existing = previous_columns.get(target_column)
             table_config.columns[target_column] = (
                 existing.model_copy(update={"source": source_column, "target_type": target_type or existing.target_type})
                 if existing is not None
@@ -2819,18 +3112,15 @@ if Signal is not None:
 
 
     def _target_type_for_column(target_dbms: Dbms, column: ColumnSelection, target_type_override: str | None = None) -> str:
-        if target_type_override:
-            return target_type_override
+        if target_type_override and (override := parse_target_type_override(target_dbms, target_type_override)):
+            return override[0]
         if target_dbms in {Dbms.MYSQL, Dbms.MARIADB}:
             return common_type_to_mysql(column.common_type)
         return common_type_to_postgres(column.common_type)
 
 
     def _is_valid_target_type(target_dbms: Dbms, target_type: str) -> bool:
-        if not target_type.strip():
-            return False
-        common_type = mysql_type_to_common(target_type) if target_dbms in {Dbms.MYSQL, Dbms.MARIADB} else postgres_type_to_common(target_type)
-        return common_type.kind is not CommonTypeKind.UNKNOWN
+        return parse_target_type_override(target_dbms, target_type) is not None
 
 
     def _normalize_type_text(value: str) -> str:
@@ -2896,3 +3186,7 @@ if Signal is not None:
                 return QIcon(str(icon_path))
         except Exception:
             return QIcon()
+
+
+if __name__ == "__main__":
+    main()

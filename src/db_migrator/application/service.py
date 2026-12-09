@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Queue
@@ -13,33 +14,38 @@ from db_migrator.adapters.mysql import MySqlAdapterError
 from db_migrator.adapters.postgres import PostgresAdapterError
 from db_migrator.adapters.registry import AdapterRegistryError, DbmsAdapterRegistry, default_adapter_registry
 from db_migrator.config.loader import ConfigLoadError, load_config
-from db_migrator.config.models import AppConfig, ColumnTransformConfig, Dbms, IndexApplyTiming, SourceConfig, SourceOnlyColumnAction, TableRunConfig
+from db_migrator.config.models import AppConfig, ColumnTransformConfig, Dbms, ExistingTablePolicy, IndexApplyTiming, SourceConfig, SourceOnlyColumnAction, TableRunConfig
 from db_migrator.connection import ResolvedAppConfig, TunnelError, TunnelFactory, TunnelManager
+from db_migrator.core.cancellation import CancellationToken, check_cancellation
 from db_migrator.core.checkpoint import CheckpointStore
 from db_migrator.core.ddl_execution import DdlExecutionBlocked, execute_schema_ddl
-from db_migrator.core.dml_migration import build_resume_plan, build_retry_failed_plan, migrate_tables
+from db_migrator.core.dml_migration import DmlRollbackError, build_resume_plan, build_retry_failed_plan, migrate_tables
 from db_migrator.core.engine import MigrationEngine
 from db_migrator.core.events import EventPublisher, MigrationEvent, QueueEventPublisher
 from db_migrator.core.existing_table_policy import build_existing_table_execution_plan
 from db_migrator.core.health import run_health_checks
-from db_migrator.core.incremental import migrate_incremental_tables
-from db_migrator.core.indexes import execute_index_ddls
+from db_migrator.core.incremental import IncrementalRollbackError, migrate_incremental_tables
+from db_migrator.core.indexes import execute_index_ddls, plan_index_migration
 from db_migrator.core.foreign_keys import execute_foreign_key_ddls, generate_foreign_key_ddls
 from db_migrator.core.manual_migration import export_manual_migration_files
-from db_migrator.core.validation import ValidationEndpoint, ValidationMetadata, validate_tables
+from db_migrator.core.safety_guard import TargetSafetyGuard
+from db_migrator.core.validation import ValidationEndpoint, ValidationMetadata, ValidationStatus, validate_tables
 from db_migrator.core.validation_readers import SourceTargetValidationReader
-from db_migrator.application.table_mapping import ColumnPlanTargetAdapter, TargetMappingAdapter
+from db_migrator.application.table_mapping import ColumnPlanTargetAdapter
 from db_migrator.reports.dry_run import DryRunMetadata, build_dry_run_report, write_dry_run_report
 from db_migrator.reports.execution_artifacts import load_data_sync_artifacts, load_execution_artifacts
 from db_migrator.reports.final_report import write_validation_report
 from db_migrator.reports.incremental_report import write_incremental_report
 from db_migrator.reports.metadata import ReportEndpoint
+from db_migrator.reports.output import ReportWriteError, report_run_directory
 from db_migrator.schema.common_types import CommonType
 from db_migrator.schema.models import SamplePosition, SchemaSnapshot, TableRef, TableSchema
+from db_migrator.schema.object_checks import pending_schema_objects
 from db_migrator.schema.schema_pair import SchemaPairPlan, SchemaPairResolver
 from db_migrator.schema.snapshot_io import SchemaSnapshotLoadError, load_schema_snapshot_from_json
-from db_migrator.schema.table_mapping import TableMappingResolver
+from db_migrator.schema.table_mapping import TableMappingError, TableMappingResolver, default_target_schema_name
 from db_migrator.schema.table_selection import stable_order_columns
+from db_migrator.schema.type_mapping import expected_target_column_type
 
 
 @dataclass(frozen=True)
@@ -159,7 +165,7 @@ class MigrationApplicationService:
                 app_config = runtime.resolved
                 original_config = runtime.original
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_snapshot = self._load_target_snapshot(app_config, original_config)
+                target_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
             tables = tuple(_table_selection(table) for table in snapshot.tables)
             target_tables = tuple(_table_selection(table) for table in target_snapshot.tables)
             return CommandResult(
@@ -171,6 +177,21 @@ class MigrationApplicationService:
             )
         except _KNOWN_ERRORS as exc:
             return _failure("scan-tables", exc)
+
+    def run_scan_target_tables(self, *, config: AppConfig, source_tables: tuple[TableRef, ...]) -> CommandResult:
+        try:
+            with self._tunnel_manager.open(config, include_source=False, include_target=True) as resolved:
+                snapshot = self._scan_target_snapshot(resolved.resolved, resolved.original, source_tables)
+            target_tables = tuple(_table_selection(table) for table in snapshot.tables)
+            return CommandResult(
+                command="scan-target-tables",
+                success=True,
+                message=f"target_tables={len(target_tables)}",
+                table_count=len(target_tables),
+                details={"target_tables": target_tables},
+            )
+        except _KNOWN_ERRORS as exc:
+            return _failure("scan-target-tables", exc)
 
     def run_table_preview(
         self,
@@ -184,14 +205,16 @@ class MigrationApplicationService:
         type_overrides: dict[str, str] | None = None,
         source_only_actions: dict[str, SourceOnlyColumnAction] | None = None,
         sample_size: int = 30,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
         try:
             with self._command_runtime(config, include_source=True, include_target=True) as runtime:
+                check_cancellation(cancellation)
                 assert runtime.source is not None
                 app_config = runtime.resolved
                 original_config = runtime.original
                 source_snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_snapshot = self._load_target_snapshot(app_config, original_config)
+                check_cancellation(cancellation)
                 preview_config = original_config.model_copy(deep=True)
                 table_config = preview_config.tables.get(table_identifier, TableRunConfig())
                 table_config.target_schema = target_schema or table_config.target_schema
@@ -200,6 +223,8 @@ class MigrationApplicationService:
                 table_config.source_only_columns = source_only_actions or table_config.source_only_columns
                 preview_config.tables[table_identifier] = table_config
                 selected_snapshot = _filter_snapshot(source_snapshot, {table_identifier})
+                target_snapshot = self._load_target_snapshot(app_config, preview_config, selected_snapshot)
+                check_cancellation(cancellation)
                 schema_plan = self._resolve_schema_plan(preview_config, source_snapshot=selected_snapshot, target_snapshot=target_snapshot)
                 if not schema_plan.pairs:
                     return CommandResult(command="table-preview", success=False, message=f"table not found: {table_identifier}")
@@ -210,6 +235,7 @@ class MigrationApplicationService:
                     runtime.source.sample_rows(plan.source_table.ref, read_columns, sample_size, order_by, SamplePosition.FIRST)
                 )
                 columns = plan.write_columns or tuple(rows[0].keys() if rows else ())
+            check_cancellation(cancellation)
             return CommandResult(
                 command="table-preview",
                 success=True,
@@ -227,54 +253,79 @@ class MigrationApplicationService:
     def run_dry_run(
         self,
         *,
-        config: Path | None = None,
-        schema_file: Path | None = None,
+        config: Path | AppConfig | None = None,
+        schema_file: Path | SchemaSnapshot | None = None,
         output_dir: Path | None = None,
         selected_tables: set[str] | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
+        command = "dry-run"
         try:
+            check_cancellation(cancellation)
             with self._command_runtime(config, include_source=True, include_target=True) as runtime:
                 assert runtime.source is not None
                 app_config = runtime.resolved
                 report_config = runtime.original
+                check_cancellation(cancellation)
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_snapshot = self._load_target_snapshot(app_config, report_config)
-            snapshot = _filter_snapshot(snapshot, selected_tables)
+                check_cancellation(cancellation)
+                snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_snapshot = self._load_target_snapshot(app_config, report_config, snapshot)
+            check_cancellation(cancellation)
             schema_plan = self._resolve_schema_plan(report_config, source_snapshot=snapshot, target_snapshot=target_snapshot)
+            policy = report_config.migration.existing_table_policy
+            execution_plan = build_existing_table_execution_plan(
+                schema_plan, policy, include_target_only_sync=selected_tables is None
+            )
+            target_snapshot = SchemaSnapshot(tables=tuple(
+                pair.target_table if pair.target_exists else pair.column_plan.target_table for pair in schema_plan.pairs
+            ))
+            column_plans = schema_plan.column_plans
+            if policy is ExistingTablePolicy.OVERWRITE:
+                target_snapshot = execution_plan.ddl_snapshot
+                column_plans = execution_plan.column_plans
+            check_cancellation(cancellation)
             report = build_dry_run_report(
-                schema_plan.target_snapshot,
+                target_snapshot,
                 source_snapshot=schema_plan.source_snapshot,
                 source_dbms=report_config.source.dbms,
                 target_dbms=report_config.target.dbms,
-                target_database=report_config.target.database,
                 metadata=_dry_run_metadata(report_config),
                 registry=self._registry,
                 app_config=report_config,
-                column_plans=_column_plan_by_source_key(schema_plan),
+                column_plans={_table_identifier(plan.source_table): plan for plan in column_plans.values()},
                 schema_origins=_schema_origin_by_source_key(schema_plan),
+                blocking_reasons=execution_plan.blocking_reasons,
             )
-            resolved_output_dir = output_dir or Path(report_config.report.output_dir)
-            write_dry_run_report(report, resolved_output_dir)
+            check_cancellation(cancellation)
+            output_root = output_dir or Path(report_config.report.output_dir)
+            with report_run_directory(output_root, command) as run:
+                report_dir = run.directory
+                write_dry_run_report(report, report_dir, cancellation=cancellation)
+                check_cancellation(cancellation)
             return CommandResult(
-                command="dry-run",
+                command=command,
                 success=True,
-                message=f"dry_run_report={resolved_output_dir} tables={report.table_count} warnings={report.warning_count}",
-                output_dir=resolved_output_dir,
-                report_html=resolved_output_dir / "summary.html",
+                message=f"dry_run_report={report_dir} tables={report.table_count} warnings={report.warning_count}",
+                output_dir=report_dir,
+                report_html=report_dir / "summary.html",
                 table_count=report.table_count,
                 warning_count=report.warning_count,
+                details={"blocking_reasons": report.blocking_reasons, "report_run": run},
             )
-        except _KNOWN_ERRORS as exc:
-            return _failure("dry-run", exc)
+        except _KNOWN_ERRORS + (ReportWriteError,) as exc:
+            return _failure(command, exc)
 
     def run_apply_ddl(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         output_file: Path | None = None,
         dry_run_report_path: Path | None = None,
         selected_tables: set[str] | None = None,
+        event_publisher: EventPublisher | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
         try:
             with self._command_runtime(config, include_source=True, include_target=True) as runtime:
@@ -282,11 +333,9 @@ class MigrationApplicationService:
                 assert runtime.target is not None
                 app_config = runtime.resolved
                 safety_config = runtime.original
-                if dry_run_report_path is not None:
-                    safety_config.migration.dry_run_report_path = str(dry_run_report_path)
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_scan_snapshot = self._load_target_snapshot(app_config, safety_config)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_scan_snapshot = self._load_target_snapshot(app_config, safety_config, snapshot)
                 schema_plan = self._resolve_schema_plan(safety_config, source_snapshot=snapshot, target_snapshot=target_scan_snapshot)
                 execution_plan = build_existing_table_execution_plan(
                     schema_plan,
@@ -302,6 +351,9 @@ class MigrationApplicationService:
                     registry=self._registry,
                     column_plans=execution_plan.column_plans,
                     execution_plan=execution_plan,
+                    event_publisher=event_publisher,
+                    dry_run_report_path=dry_run_report_path,
+                    cancellation=cancellation,
                 )
             failed_count = sum(1 for table in summary.tables if not table.success)
             return CommandResult(
@@ -319,8 +371,8 @@ class MigrationApplicationService:
     def run_apply_indexes(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         output_file: Path | None = None,
         phase: IndexApplyTiming = IndexApplyTiming.POST_DATA,
         selected_tables: set[str] | None = None,
@@ -332,13 +384,14 @@ class MigrationApplicationService:
                 app_config = runtime.resolved
                 original_config = runtime.original
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_scan_snapshot = self._load_target_snapshot(app_config, original_config)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_scan_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
                 schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=target_scan_snapshot)
+                pending = pending_schema_objects(schema_plan.expected_target_snapshot, target_scan_snapshot)
                 resolved_output_file = output_file or Path(original_config.report.output_dir) / f"index-execution-{phase.value}.json"
                 summary = execute_index_ddls(
                     config=original_config,
-                    snapshot=schema_plan.target_snapshot,
+                    snapshot=pending,
                     executor=runtime.target,
                     phase=phase,
                     report_output_path=resolved_output_file,
@@ -362,8 +415,8 @@ class MigrationApplicationService:
     def run_apply_foreign_keys(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         output_file: Path | None = None,
         selected_tables: set[str] | None = None,
     ) -> CommandResult:
@@ -374,10 +427,15 @@ class MigrationApplicationService:
                 app_config = runtime.resolved
                 original_config = runtime.original
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_scan_snapshot = self._load_target_snapshot(app_config, original_config)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_scan_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
                 schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=target_scan_snapshot)
-                foreign_key_ddls = generate_foreign_key_ddls(schema_plan.target_snapshot, target_dbms=original_config.target.dbms)
+                pending = pending_schema_objects(schema_plan.expected_target_snapshot, target_scan_snapshot)
+                foreign_key_ddls = (
+                    generate_foreign_key_ddls(pending, target_dbms=original_config.target.dbms)
+                    if original_config.migration.apply_foreign_keys
+                    else ()
+                )
                 results = execute_foreign_key_ddls(ddls=foreign_key_ddls, executor=runtime.target)
                 resolved_output_file = output_file or Path(original_config.report.output_dir) / "foreign-key-execution.json"
                 _write_foreign_key_execution_report(foreign_key_ddls, results, resolved_output_file)
@@ -408,10 +466,10 @@ class MigrationApplicationService:
                 app_config = runtime.resolved
                 original_config = runtime.original
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_scan_snapshot = self._load_target_snapshot(app_config, original_config)
-            snapshot = _filter_snapshot(snapshot, selected_tables)
+                snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_scan_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
             schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=target_scan_snapshot)
-            generator = self._registry.create_ddl_generator(original_config.target.dbms, target_database=original_config.target.database)
+            generator = self._registry.create_ddl_generator(original_config.target.dbms)
             statements = tuple(generator.generate_create_table(table).ddl for table in schema_plan.target_snapshot.tables)
             sql = "\n\n".join(statements)
             resolved_output_dir = output_dir or Path(original_config.report.output_dir)
@@ -443,10 +501,10 @@ class MigrationApplicationService:
                 app_config = runtime.resolved
                 original_config = runtime.original
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_scan_snapshot = self._load_target_snapshot(app_config, original_config)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_scan_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
                 schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=target_scan_snapshot)
-                generator = self._registry.create_ddl_generator(original_config.target.dbms, target_database=original_config.target.database)
+                generator = self._registry.create_ddl_generator(original_config.target.dbms)
                 statements = tuple(generator.generate_create_table(table).ddl for table in schema_plan.target_snapshot.tables)
                 ddl_sql = "\n\n".join(statements)
                 resolved_output_dir = output_dir or Path(original_config.report.output_dir)
@@ -480,12 +538,14 @@ class MigrationApplicationService:
     def run_migrate_data(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         checkpoint_db: Path = Path("checkpoints/migration.sqlite"),
         event_publisher: EventPublisher,
         selected_tables: set[str] | None = None,
         output_dir: Path | None = None,
+        dry_run_report_path: Path | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
         return self._run_checkpointed_migration(
             command="migrate-data",
@@ -496,16 +556,20 @@ class MigrationApplicationService:
             retry_failed_only=None,
             selected_tables=selected_tables,
             output_dir=output_dir,
+            dry_run_report_path=dry_run_report_path,
+            cancellation=cancellation,
         )
 
     def run_resume(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         checkpoint_db: Path = Path("checkpoints/migration.sqlite"),
         event_publisher: EventPublisher,
         selected_tables: set[str] | None = None,
+        dry_run_report_path: Path | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
         return self._run_checkpointed_migration(
             command="resume",
@@ -515,16 +579,20 @@ class MigrationApplicationService:
             event_publisher=event_publisher,
             retry_failed_only=False,
             selected_tables=selected_tables,
+            dry_run_report_path=dry_run_report_path,
+            cancellation=cancellation,
         )
 
     def run_retry_failed(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         checkpoint_db: Path = Path("checkpoints/migration.sqlite"),
         event_publisher: EventPublisher,
         selected_tables: set[str] | None = None,
+        dry_run_report_path: Path | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
         return self._run_checkpointed_migration(
             command="retry-failed",
@@ -534,16 +602,19 @@ class MigrationApplicationService:
             event_publisher=event_publisher,
             retry_failed_only=True,
             selected_tables=selected_tables,
+            dry_run_report_path=dry_run_report_path,
+            cancellation=cancellation,
         )
 
     def run_validate(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         output_dir: Path | None = None,
         selected_tables: set[str] | None = None,
     ) -> CommandResult:
+        command = "validate"
         try:
             with self._command_runtime(config, include_source=True, include_target=True) as runtime:
                 assert runtime.source is not None
@@ -552,9 +623,11 @@ class MigrationApplicationService:
                 original_config = runtime.original
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
-                actual_target_snapshot = self._load_target_snapshot(app_config, original_config)
+                actual_target_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
                 schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=actual_target_snapshot)
-                resolved_output_dir = output_dir or Path(original_config.report.output_dir)
+                expected_structure = _expected_validation_snapshot(schema_plan.expected_target_snapshot, original_config)
+                validation_target = _validation_target_snapshot(actual_target_snapshot, schema_plan, original_config)
+                output_root = output_dir or Path(original_config.report.output_dir)
                 report = validate_tables(
                     job_id=original_config.job.name,
                     tables=schema_plan.source_snapshot.tables,
@@ -562,33 +635,39 @@ class MigrationApplicationService:
                     verification=original_config.verification,
                     metadata=_validation_metadata(original_config),
                     target_table_resolver=lambda table: schema_plan.column_plans[table].target_table.ref,
-                    source_snapshot=schema_plan.target_snapshot,
-                    target_snapshot=actual_target_snapshot,
-                    execution_artifacts=load_execution_artifacts(resolved_output_dir),
-                    data_sync_artifacts=load_data_sync_artifacts(resolved_output_dir),
+                    source_snapshot=expected_structure,
+                    target_snapshot=validation_target,
+                    execution_artifacts=load_execution_artifacts(output_root),
+                    data_sync_artifacts=load_data_sync_artifacts(output_root),
+                    range_batch_size=original_config.migration.batch_size,
                 )
-                write_validation_report(report, resolved_output_dir)
+                with report_run_directory(output_root, command) as run:
+                    report_dir = run.directory
+                    write_validation_report(report, report_dir)
             return CommandResult(
-                command="validate",
-                success=True,
-                message=f"validation_report={resolved_output_dir} status={report.status} tables={len(report.tables)}",
+                command=command,
+                success=report.status == ValidationStatus.MATCHED,
+                message=f"validation_report={report_dir} status={report.status} tables={len(report.tables)}",
                 job_id=app_config.job.name,
                 status=report.status,
-                output_dir=resolved_output_dir,
-                report_html=resolved_output_dir / "summary.html",
+                output_dir=report_dir,
+                report_html=report_dir / "summary.html",
                 table_count=len(report.tables),
             )
-        except _KNOWN_ERRORS as exc:
-            return _failure("validate", exc)
+        except _KNOWN_ERRORS + (ReportWriteError,) as exc:
+            return _failure(command, exc)
 
     def run_incremental(
         self,
         *,
-        config: Path,
-        schema_file: Path | None = None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None = None,
         output_dir: Path | None = None,
         selected_tables: set[str] | None = None,
+        repair_watermark_gaps: bool = False,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
+        command = "migrate-incremental"
         try:
             with self._command_runtime(config, include_source=True, include_target=True) as runtime:
                 assert runtime.source is not None
@@ -597,49 +676,60 @@ class MigrationApplicationService:
                 original_config = runtime.original
                 if not original_config.incremental.enabled:
                     return CommandResult(
-                        command="migrate-incremental",
+                        command=command,
                         success=False,
                         message="incremental.enabled must be true to run migrate-incremental.",
                     )
                 resolver = TableMappingResolver(original_config)
-                original_config.incremental.watermarks = resolver.incremental_watermarks()
+                incremental_config = original_config.incremental.model_copy(update={"watermarks": resolver.incremental_watermarks()})
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
+                schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=target_snapshot)
+                column_plans = schema_plan.column_plans
                 report = migrate_incremental_tables(
                     job_id=original_config.job.name,
                     tables=snapshot.tables,
                     source=runtime.source,
-                    target=TargetMappingAdapter(runtime.target, resolver),
+                    target=runtime.target,
                     migration_config=original_config.migration,
-                    incremental_config=original_config.incremental,
-                    target_table_resolver=resolver.target_ref_for,
+                    incremental_config=incremental_config,
+                    column_plans=column_plans,
+                    repair_watermark_gaps=repair_watermark_gaps,
+                    cancellation=cancellation,
                 )
-                resolved_output_dir = output_dir or Path(original_config.report.output_dir)
-                write_incremental_report(report, resolved_output_dir)
+                output_root = output_dir or Path(original_config.report.output_dir)
+                with report_run_directory(output_root, command) as run:
+                    report_dir = run.directory
+                    write_incremental_report(report, report_dir)
             return CommandResult(
-                command="migrate-incremental",
-                success=True,
-                message=f"incremental_report={resolved_output_dir} tables={len(report.tables)} rows_upserted={report.rows_upserted}",
+                command=command,
+                success=report.status != "failed",
+                message=(f"incremental_report={report_dir} status={report.status} tables={len(report.tables)} "
+                         f"rows_upserted={report.rows_upserted} watermark_gaps={report.watermark_gaps}"),
                 job_id=original_config.job.name,
-                output_dir=resolved_output_dir,
-                report_html=resolved_output_dir / "summary.html",
+                status=report.status,
+                output_dir=report_dir,
+                report_html=report_dir / "summary.html",
                 table_count=len(report.tables),
                 rows_upserted=report.rows_upserted,
             )
-        except _KNOWN_ERRORS as exc:
-            return _failure("migrate-incremental", exc)
+        except _KNOWN_ERRORS + (IncrementalRollbackError, ReportWriteError) as exc:
+            return _failure(command, exc)
 
     def _run_checkpointed_migration(
         self,
         *,
         command: str,
-        config: Path,
-        schema_file: Path | None,
+        config: Path | AppConfig,
+        schema_file: Path | SchemaSnapshot | None,
         checkpoint_db: Path,
         event_publisher: EventPublisher,
         retry_failed_only: bool | None,
         selected_tables: set[str] | None,
         output_dir: Path | None = None,
+        dry_run_report_path: Path | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CommandResult:
         try:
             with self._command_runtime(config, include_source=True, include_target=True) as runtime:
@@ -649,20 +739,20 @@ class MigrationApplicationService:
                 original_config = runtime.original
                 checkpoint_store = CheckpointStore(checkpoint_db)
                 snapshot = self._load_snapshot(app_config.source.schema_name, runtime.source, schema_file, source_dbms=app_config.source.dbms)
-                target_scan_snapshot = self._load_target_snapshot(app_config, original_config)
                 snapshot = _filter_snapshot(snapshot, selected_tables)
+                target_scan_snapshot = self._load_target_snapshot(app_config, original_config, snapshot)
                 schema_plan = self._resolve_schema_plan(original_config, source_snapshot=snapshot, target_snapshot=target_scan_snapshot)
                 execution_plan = build_existing_table_execution_plan(
                     schema_plan,
                     original_config.migration.existing_table_policy,
-                    include_target_only_sync=selected_tables is None,
                 )
-                target = ColumnPlanTargetAdapter(runtime.target, execution_plan.column_plans)
+                target = ColumnPlanTargetAdapter(runtime.target, execution_plan.column_plans, config=original_config)
                 target_factory = None
                 if original_config.migration.parallel_table_count > 1:
                     target_factory = lambda: ColumnPlanTargetAdapter(
                         self._registry.create_target(app_config.target),
                         execution_plan.column_plans,
+                        config=original_config,
                     )
                 resume_plan = None
                 if retry_failed_only is not None:
@@ -671,6 +761,26 @@ class MigrationApplicationService:
                         if retry_failed_only
                         else build_resume_plan(original_config.job.name, execution_plan.dml_source_tables, checkpoint_store)
                     )
+                if original_config.migration.existing_table_policy is ExistingTablePolicy.SYNC:
+                    resume_tables = resume_plan.selected_tables if resume_plan is not None else None
+                    table_count = len(execution_plan.dml_source_tables)
+                    if resume_tables is not None:
+                        table_count = len(set(resume_tables) & execution_plan.column_plans.keys())
+                    decision = TargetSafetyGuard().evaluate_config(
+                        original_config,
+                        table_count=table_count,
+                        destructive_table_count=table_count,
+                        dry_run_report_path=dry_run_report_path,
+                    )
+                    if not decision.allowed:
+                        reasons = ", ".join(decision.blocking_reasons)
+                        return CommandResult(
+                            command=command,
+                            success=False,
+                            status="blocked",
+                            message=f"Sync data migration blocked by Safety Guard: {reasons}",
+                            details={"blocking_reasons": decision.blocking_reasons},
+                        )
                 result = migrate_tables(
                     job_id=original_config.job.name,
                     tables=execution_plan.dml_source_tables,
@@ -683,35 +793,58 @@ class MigrationApplicationService:
                     column_plans=execution_plan.column_plans,
                     data_execution_report=(output_dir / "data-sync-execution.json") if output_dir is not None else None,
                     target_factory=target_factory,
+                    cancellation=cancellation,
                 )
             return CommandResult(
                 command=command,
-                success=True,
-                message=f"job_id={result.job_id} tables={len(result.tables)} rows_written={result.rows_written}",
+                success=result.status == "completed",
+                message=(
+                    f"job_id={result.job_id} status={result.status} tables={len(result.tables)} "
+                    f"rows_written={result.rows_written} checkpoint={checkpoint_db}"
+                ),
                 job_id=result.job_id,
+                status=result.status,
                 table_count=len(result.tables),
                 rows_written=result.rows_written,
                 output_file=checkpoint_db,
             )
-        except _KNOWN_ERRORS as exc:
+        except _KNOWN_ERRORS + (DmlRollbackError,) as exc:
             return _failure(command, exc)
 
     def _load_snapshot(
         self,
         schema_name: str,
         source: SourceAdapter,
-        schema_file: Path | None,
+        schema_file: Path | SchemaSnapshot | None,
         *,
         source_dbms: Dbms,
     ) -> SchemaSnapshot:
+        if isinstance(schema_file, SchemaSnapshot):
+            return schema_file
         if schema_file is not None:
             return load_schema_snapshot_from_json(schema_file, source_dbms=source_dbms)
         return source.scan_schema(schema_name)
 
-    def _load_target_snapshot(self, app_config: AppConfig, original_config: AppConfig) -> SchemaSnapshot:
+    def _load_target_snapshot(
+        self, app_config: AppConfig, original_config: AppConfig, source_snapshot: SchemaSnapshot,
+    ) -> SchemaSnapshot:
+        return self._scan_target_snapshot(app_config, original_config, (table.ref for table in source_snapshot.tables))
+
+    def _scan_target_snapshot(
+        self, app_config: AppConfig, original_config: AppConfig, source_tables: Iterable[TableRef],
+    ) -> SchemaSnapshot:
+        mapper = TableMappingResolver(original_config)
+        default_schema = default_target_schema_name(original_config)
+        mapped_refs = {mapper.target_ref_for(ref) for ref in source_tables}
         target_schema_reader = self._registry.create_source(_target_schema_scan_config(app_config, original_config))
         try:
-            return target_schema_reader.scan_schema(_target_schema_name(original_config))
+            default_snapshot = target_schema_reader.scan_schema(default_schema)
+            tables = list(default_snapshot.tables)
+            for schema in sorted({ref.schema for ref in mapped_refs} - {default_schema}):
+                snapshot = target_schema_reader.scan_schema(schema)
+                # Mappings authorize only the named tables outside the default sync scope.
+                tables.extend(table for table in snapshot.tables if table.ref in mapped_refs)
+            return SchemaSnapshot(tables=tuple(tables), non_table_objects=default_snapshot.non_table_objects)
         finally:
             _close_adapter(target_schema_reader)
 
@@ -722,7 +855,7 @@ class MigrationApplicationService:
         source_snapshot: SchemaSnapshot,
         target_snapshot: SchemaSnapshot | None,
     ) -> SchemaPairPlan:
-        return SchemaPairResolver(config, target_schema_name=_target_schema_name(config)).resolve(
+        return SchemaPairResolver(config).resolve(
             source_snapshot=source_snapshot,
             target_snapshot=target_snapshot,
         )
@@ -730,12 +863,12 @@ class MigrationApplicationService:
     @contextmanager
     def _command_runtime(
         self,
-        config_path: Path | None,
+        config_path: Path | AppConfig | None,
         *,
         include_source: bool,
         include_target: bool,
     ) -> Iterator[CommandRuntime]:
-        app_config = load_config(config_path)
+        app_config = config_path if isinstance(config_path, AppConfig) else load_config(config_path)
         source: SourceAdapter | None = None
         target: TargetAdapter | None = None
         with self._tunnel_manager.open(app_config, include_source=include_source, include_target=include_target) as resolved_config:
@@ -751,6 +884,7 @@ class MigrationApplicationService:
 
 
 _KNOWN_ERRORS = (
+    TableMappingError,
     ConfigLoadError,
     SchemaSnapshotLoadError,
     PostgresAdapterError,
@@ -792,8 +926,43 @@ def _filter_snapshot(snapshot: SchemaSnapshot, selected_tables: set[str] | None)
     return SchemaSnapshot(tables=tuple(table for table in snapshot.tables if _table_identifier(table) in selected_tables))
 
 
-def _column_plan_by_source_key(schema_plan: SchemaPairPlan):
-    return {_table_identifier(pair.source_table): pair.column_plan for pair in schema_plan.pairs}
+def _expected_validation_snapshot(snapshot: SchemaSnapshot, config: AppConfig) -> SchemaSnapshot:
+    decisions = plan_index_migration(snapshot, config=config, target_dbms=config.target.dbms)
+    retained_indexes = {
+        (decision.schema, decision.table, decision.index)
+        for decision in decisions if config.migration.apply_indexes and decision.timing != IndexApplyTiming.SKIP.value
+    }
+    tables = []
+    for table in snapshot.tables:
+        columns = []
+        for column in table.columns:
+            target_type = expected_target_column_type(config.target.dbms, column)
+            columns.append(replace(column, source_type=target_type.source_type or column.source_type, common_type=target_type))
+        tables.append(replace(
+            table,
+            columns=tuple(columns),
+            indexes=tuple(index for index in table.indexes if (table.ref.schema, table.ref.name, index.name) in retained_indexes),
+            foreign_keys=table.foreign_keys if config.migration.apply_foreign_keys else (),
+        ))
+    return replace(snapshot, tables=tuple(tables))
+
+
+def _validation_target_snapshot(snapshot: SchemaSnapshot, plan: SchemaPairPlan, config: AppConfig) -> SchemaSnapshot:
+    allowed_extras: dict[TableRef, set[str]] = {}
+    for pair in plan.pairs:
+        table_config = config.tables.get(_table_identifier(pair.source_table))
+        if table_config is None or pair.create_column_plan is None:
+            continue
+        expected_names = {column.name for column in pair.create_column_plan.target_table.columns}
+        allowed_extras[pair.target_table.ref] = {
+            name for name, rule in table_config.columns.items()
+            if name not in expected_names and (rule.skip or rule.null or rule.default is not None)
+        }
+    return replace(snapshot, tables=tuple(
+        replace(table, columns=tuple(column for column in table.columns if column.name not in allowed_extras[table.ref]))
+        if table.ref in allowed_extras else table
+        for table in snapshot.tables
+    ))
 
 
 def _apply_preview_column_mappings(table_config: TableRunConfig, column_mappings: dict[str, str], type_overrides: dict[str, str]) -> None:
@@ -915,15 +1084,7 @@ def _target_schema_scan_config(app_config: AppConfig, original_config: AppConfig
         host=app_config.target.host,
         port=app_config.target.port,
         database=metadata_config.target.database,
-        schema=_target_schema_name(metadata_config),
+        schema=default_target_schema_name(metadata_config),
         user=metadata_config.target.user,
         password=metadata_config.target.password,
     )
-
-
-def _target_schema_name(app_config: AppConfig) -> str:
-    if app_config.target.schema_name:
-        return app_config.target.schema_name
-    if app_config.target.dbms in {Dbms.MYSQL, Dbms.MARIADB}:
-        return app_config.target.database
-    return app_config.source.schema_name

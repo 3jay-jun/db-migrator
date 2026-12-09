@@ -78,6 +78,15 @@ def apply_indexes(
     _print_or_fail(_service.run_apply_indexes(config=config, schema_file=schema_file, output_file=output_file, phase=phase))
 
 
+@app.command("apply-foreign-keys")
+def apply_foreign_keys(
+    config: Path = typer.Option(..., "--config", "-c"),
+    schema_file: Path | None = typer.Option(None, "--schema-file"),
+    output_file: Path | None = typer.Option(None, "--output-file"),
+) -> None:
+    _print_or_fail(_service.run_apply_foreign_keys(config=config, schema_file=schema_file, output_file=output_file))
+
+
 @app.command("resume")
 def resume(
     config: Path = typer.Option(..., "--config", "-c"),
@@ -124,8 +133,11 @@ def migrate_incremental(
     config: Path = typer.Option(..., "--config", "-c"),
     schema_file: Path | None = typer.Option(None, "--schema-file"),
     output_dir: Path | None = typer.Option(None, "--output-dir"),
+    repair_watermark_gaps: bool = typer.Option(False, "--repair-watermark-gaps", help="Upsert detected differences before the start watermark and rows with NULL watermarks."),
 ) -> None:
-    _print_or_fail(_service.run_incremental(config=config, schema_file=schema_file, output_dir=output_dir))
+    _print_or_fail(_service.run_incremental(
+        config=config, schema_file=schema_file, output_dir=output_dir, repair_watermark_gaps=repair_watermark_gaps,
+    ))
 
 
 @_self_test_app.command("run")
@@ -167,6 +179,11 @@ def doctor(project_root: Path = typer.Option(Path("."), "--project-root")) -> No
 
 
 def _print_or_fail(result: CommandResult) -> None:
+    if result.report_html is not None:
+        typer.echo(result.message, err=not result.success)
+        if not result.success:
+            raise typer.Exit(code=2)
+        return
     if not result.success:
         raise typer.BadParameter(result.message)
     console.print(result.message)

@@ -1,12 +1,17 @@
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+import sqlite3
+
+import pytest
 
 from db_migrator.config.models import MigrationConfig
-from db_migrator.core.checkpoint import CheckpointStore
+from db_migrator.core.cancellation import CancellationToken
+from db_migrator.core.checkpoint import CheckpointStore, PendingCommit
 from db_migrator.core.dml_migration import build_resume_plan, build_retry_failed_plan, migrate_tables
 from db_migrator.core.events import EventType, MigrationEvent, QueueEventPublisher
-from db_migrator.schema.models import ReadCursor, RowBatch, TableSchema, WriteResult
+from db_migrator.schema.models import IndexSchema, ReadCursor, RowBatch, RowData, TableSchema, WriteResult
 from db_migrator.schema.snapshot_io import load_schema_snapshot_from_json
 
 
@@ -57,9 +62,65 @@ class RecordingTarget:
     def commit(self) -> None:
         return None
 
+    def rollback(self) -> None:
+        return None
+
+
+class TransactionTarget(RecordingTarget):
+    def __init__(self, failure: str) -> None:
+        super().__init__()
+        self.failure = failure
+        self.pending: list[tuple[str, int]] = []
+        self.committed: list[tuple[str, int]] = []
+
+    def write_batch(self, table_schema: TableSchema, rows: tuple[RowData, ...]) -> WriteResult:
+        self.pending.extend((table_schema.ref.name, row["id"]) for row in rows)
+        if ("users", 4) in self.pending:
+            if self.failure == "cancel":
+                raise KeyboardInterrupt
+            if self.failure == "write":
+                return WriteResult(False, 0, "forced write failure")
+        return WriteResult(True, len(rows), "written")
+
+    def commit(self) -> None:
+        if self.failure == "commit" and ("users", 4) in self.pending:
+            raise ValueError("forced commit failure")
+        self.committed.extend(self.pending)
+        self.pending.clear()
+
+    def rollback(self) -> None:
+        self.pending.clear()
+
 
 def _snapshot():
     return load_schema_snapshot_from_json(Path("tests/fixtures/schema_snapshot.json"))
+
+
+def test_cancellation_token_rolls_back_pending_writes_and_keeps_pending_tables_resumable(tmp_path: Path) -> None:
+    users, orders = _snapshot().tables
+    store = CheckpointStore(tmp_path / "checkpoint.sqlite")
+    token = CancellationToken()
+
+    class CancelOnWrite(TransactionTarget):
+        def write_batch(self, table_schema: TableSchema, rows: tuple[RowData, ...]) -> WriteResult:
+            result = super().write_batch(table_schema, rows)
+            if rows[0]["id"] == 4:
+                token.request()
+            return result
+
+    target = CancelOnWrite("none")
+    result = migrate_tables(
+        job_id="job-1", tables=(users, orders),
+        source=CursorRecordingSource({"users": [{"id": key} for key in range(1, 6)], "orders": [{"id": 7}]}),
+        target=target, checkpoint_store=store, event_publisher=QueueEventPublisher(Queue()),
+        migration_config=MigrationConfig(batch_size=1, commit_interval=2), cancellation=token,
+    )
+
+    assert result.status == "cancelled"
+    assert target.committed == [("users", 1), ("users", 2)] and target.pending == []
+    assert set(store.resumable_tables("job-1")) == {users.ref, orders.ref}
+    assert store.latest_checkpoint_for_table("job-1", users.ref).next_offset == 2
+    assert store.latest_checkpoint_for_table("job-1", orders.ref).next_offset == 0
 
 
 def test_resume_plan_starts_from_latest_successful_checkpoint(tmp_path) -> None:
@@ -176,5 +237,127 @@ def test_keyboard_interrupt_records_cancelled_checkpoint_and_event(tmp_path) -> 
     )
 
     assert result.tables[0].status == "cancelled"
-    assert checkpoint_store.latest_checkpoint_for_table("job-1", users.ref).status == "cancelled"
+    checkpoint = checkpoint_store.latest_checkpoint_for_table("job-1", users.ref)
+    assert checkpoint.status == "cancelled"
+    assert checkpoint.next_offset == 0
     assert EventType.JOB_CANCELLED in [event_queue.get().type for _ in range(event_queue.qsize())]
+
+
+@pytest.mark.parametrize(("failure", "retry"), [("cancel", False), ("write", False), ("write", True), ("commit", True)])
+def test_recovery_uses_last_commit_and_keeps_next_tables_isolated(tmp_path: Path, failure: str, retry: bool) -> None:
+    tables = _snapshot().tables
+    store = CheckpointStore(tmp_path / "checkpoints.sqlite")
+    source = CursorRecordingSource({"users": [{"id": key} for key in range(1, 6)], "orders": [{"id": 7}]})
+    target = TransactionTarget(failure)
+    migration_config = MigrationConfig(batch_size=1, commit_interval=2)
+    publisher = QueueEventPublisher(Queue())
+    first = migrate_tables(
+        job_id="job", tables=tables, source=source, target=target, checkpoint_store=store,
+        event_publisher=publisher, migration_config=migration_config,
+    )
+
+    assert first.tables[0].status == ("cancelled" if failure == "cancel" else "failed")
+    assert first.tables[0].rows_written == first.tables[0].batches_written == 2
+    assert store.latest_checkpoint_for_table("job", tables[0].ref).next_offset == 2
+    assert target.committed == [("users", 1), ("users", 2), ("orders", 7)]
+
+    target.failure = ""
+    plan = build_retry_failed_plan("job", store) if retry else build_resume_plan("job", tables, store)
+    result = migrate_tables(
+        job_id="job", tables=tables, source=source, target=target, checkpoint_store=store,
+        event_publisher=publisher, migration_config=migration_config, resume_plan=plan,
+    )
+
+    assert result.status == "completed"
+    assert source.start_offsets[-1] == ("users", 2)
+    assert target.committed == [("users", 1), ("users", 2), ("orders", 7), ("users", 3), ("users", 4), ("users", 5)]
+
+
+def test_failed_checkpoint_write_after_group_commit_recovers_from_end_of_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    users = _snapshot().tables[0]
+    store = CheckpointStore(tmp_path / "checkpoint.sqlite")
+    source = CursorRecordingSource({"users": [{"id": 1}, {"id": 2}, {"id": 3}]})
+    target = TransactionTarget("")
+    migration_config = MigrationConfig(batch_size=1, commit_interval=2)
+    publisher = QueueEventPublisher(Queue())
+    save = store.save_batch_successes
+
+    def fail_checkpoint_save(_job_id: str, _batches: tuple[RowBatch, ...]) -> None:
+        raise OSError("forced checkpoint write failure")
+
+    monkeypatch.setattr(store, "save_batch_successes", fail_checkpoint_save)
+    first = migrate_tables(
+        job_id="job", tables=(users,), source=source, target=target, checkpoint_store=store,
+        event_publisher=publisher, migration_config=migration_config,
+    )
+    assert first.status == "failed"
+    assert target.committed == [("users", 1), ("users", 2)]
+    plan = build_retry_failed_plan("job", store)
+    assert plan.table_cursors[users.ref].offset == 2
+
+    monkeypatch.setattr(store, "save_batch_successes", save)
+    result = migrate_tables(
+        job_id="job", tables=(users,), source=source, target=target, checkpoint_store=store,
+        event_publisher=publisher, migration_config=migration_config, resume_plan=plan,
+    )
+    assert result.status == "completed"
+    assert target.committed == [("users", 1), ("users", 2), ("users", 3)]
+
+
+def test_interrupted_commit_with_changed_target_is_blocked_without_discarding_intent(tmp_path: Path) -> None:
+    users = _snapshot().tables[0]
+    store = CheckpointStore(tmp_path / "checkpoint.sqlite")
+    source = CursorRecordingSource({"users": [{"id": 1}, {"id": 2}]})
+    pending = PendingCommit("original-target", "checkpoint-key", "receipt", 1, ReadCursor.offset_cursor(), ReadCursor.offset_cursor(1))
+    store.save_commit_intent("job", users.ref, pending)
+    target = RecordingTarget()
+    migration = MigrationConfig()
+    publisher = QueueEventPublisher(Queue())
+
+    def run(plan=None):
+        return migrate_tables(
+            job_id="job", tables=(users,), source=source, target=target, checkpoint_store=store,
+            event_publisher=publisher, migration_config=migration, resume_plan=plan,
+        )
+
+    assert run().tables[0].status == "blocked"
+    plan = build_retry_failed_plan("job", store)
+    assert plan.selected_tables == (users.ref,)
+    result = run(plan)
+    assert result.status == "failed" and "different source, target, or mapping" in result.tables[0].message
+    assert not source.start_offsets and not target.written_tables
+    assert store.pending_commit_for("job", users.ref) == pending
+
+
+@pytest.mark.parametrize("legacy_unique", [False, True])
+def test_old_failed_cursor_uses_commit_history_or_blocks_unsafe_unique_order(tmp_path: Path, legacy_unique: bool) -> None:
+    users = _snapshot().tables[0]
+    keys = ("email",) if legacy_unique else ("id",)
+    if legacy_unique:
+        users = replace(users, primary_key=None, indexes=(IndexSchema("users_email_key", keys, unique=True),))
+    path = tmp_path / "checkpoint.sqlite"
+    store = CheckpointStore(path)
+    durable = ReadCursor.keyset_cursor(key_columns=keys, last_key_values=(1,), offset=1)
+    unsafe = ReadCursor.keyset_cursor(key_columns=keys, last_key_values=(3,), offset=3)
+    store.save_batch_success("job", RowBatch(users.ref, ({"id": 1},), 1, 0, durable))
+    store.save_table_failure("job", users.ref, 4, unsafe, "forced failure")
+    with sqlite3.connect(path) as connection:
+        connection.execute("alter table batch_checkpoints drop column cursor_version")
+
+    store = CheckpointStore(path)
+    plan = build_retry_failed_plan("job", store)
+    assert plan.table_cursors[users.ref] == durable
+    source = CursorRecordingSource({"users": [{"id": key} for key in range(1, 5)]})
+    result = migrate_tables(
+        job_id="job", tables=(users,), source=source, target=RecordingTarget(), checkpoint_store=store,
+        event_publisher=QueueEventPublisher(Queue()), migration_config=MigrationConfig(), resume_plan=plan,
+    )
+
+    if legacy_unique:
+        assert result.tables[0].status == "blocked"
+        assert source.start_offsets == []
+    else:
+        assert result.status == "completed"
+        assert source.start_offsets == [("users", 1)]
